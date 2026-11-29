@@ -561,6 +561,53 @@ async def fund_panel(
     return ApiResponse(data=panel)
 
 
+@router.get("/weekly-report")
+async def weekly_report(
+    fmt: str = Query("html", description="html=可视化页面 / json=事实层数据"),
+    week_end: Optional[str] = Query(None, description="周结束日 YYYY-MM-DD，默认本周"),
+    force: bool = Query(False, description="突破 1h 缓存重新采集（约 10+ 请求，慎用）"),
+    policy: bool = Query(False, description="采集新闻联播政策信号（本周每天 1 请求）"),
+    narrate: bool = Query(False, description="生成 AI 综述（调用 LLM，带数字回查）"),
+    db: AsyncSession = Depends(get_db),
+):
+    """基金池周度复盘 — 事实层（指数/板块/资金流/情绪/估值 + 池内周榜 + 赛道映射）
+
+    默认纯数据无 LLM：每个数字带来源口径，不预测不荐方向。
+    两个可选增强（默认关闭，防封 + 零 LLM 成本）：
+    - policy=true：新闻联播政策信号（本周每天 1 请求）
+    - narrate=true：AI 综述（调用系统设置的 LLM，输出做数字回查并标注未核实数字）
+    默认 html 返回可视化页面；fmt=json 返回结构化事实。
+    """
+    from datetime import date as _date
+
+    from fastapi.responses import HTMLResponse
+
+    from backend.services import weekly_report_service as wrs
+    from backend.services.weekly_report_render import render_html
+    from backend.utils.timezone import now_beijing
+
+    end: Optional[_date] = None
+    if week_end:
+        try:
+            end = _date.fromisoformat(week_end)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="week_end 需为 YYYY-MM-DD")
+    try:
+        facts = await wrs.collect_facts(db, end=end, force=force, with_policy=policy)
+    except Exception as e:
+        logger.error(f"周报采集失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"周报采集失败: {type(e).__name__}")
+    # generated_at 是"这次响应"的时间，不随 facts 缓存（否则缓存命中会显示旧时间）
+    facts = {**facts, "generated_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S")}
+    narrative = None
+    if narrate:
+        from backend.services.weekly_narrative import narrate as _narrate
+        narrative = await _narrate(db, facts)
+    if fmt == "json":
+        return ApiResponse(data={"facts": facts, "narrative": narrative})
+    return HTMLResponse(render_html(facts, narrative))
+
+
 # ── 收益口径（Q11：净值复权 / 基准股息，两个键即两条回滚路径）───────────
 
 def _caliber_state(policy: dict) -> dict:

@@ -91,6 +91,10 @@ class TestSourceUnavailableState:
         monkeypatch.setattr(
             _frs.FundRealtimeService, "_get_etf_spot_tencent_full", _tx_full,
         )
+        # 必须让东财进入熔断（2026-11-29 补）：此前这里没有熔断东财，测试
+        # 只有在"东财恰好挂了"时才通过——东财正常时它会真打全市场 ETF 快照，
+        # 既触发数据源请求（违反"测试不触发限流"约束），又随机失败。
+        _frs.FundRealtimeService._source_fail_until[_frs.EM_SOURCE] = time.time() + 300
 
         d = (await etf_scan(db_session)).data
         assert d["source"] == _frs.TX_ALL_SOURCE

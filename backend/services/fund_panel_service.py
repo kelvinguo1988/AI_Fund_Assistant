@@ -102,7 +102,7 @@ class PanelContext:
     pool_total: int = 0                         # 活跃基金数
     same_exposure_count: int = 0                # 池内同首赛道基金数（含自己）
     primary_exposure: Optional[str] = None      # 首赛道名
-    exposure_ratio: Optional[float] = None      # 首赛道持仓占比 0~1
+    exposure_ratio: Optional[float] = None      # 首赛道持仓占比，**百分数**（17.6 = 17.6%）
     style_drift: bool = False                   # 双标签风格漂移警示
     inflow_available: bool = False              # 资金面可用（ETF或持仓个股）
     inflow_weighted_pct: Optional[float] = None  # 加权净流入（%）>0 流入
@@ -333,19 +333,25 @@ def judge_signal_consistency(ctx: PanelContext) -> dict:
 
 
 def judge_exposure_focus(ctx: PanelContext) -> dict:
-    """R1 赛道集中官 — 首赛道持仓占比"""
+    """R1 赛道集中官 — 首赛道持仓占比
+
+    `exposure_ratio` 口径是**百分数**（17.6 = 17.6%，来自 parse_exposure）。
+    2026-11-29 修复：此前按 0~1 小数写（阈值 0.40 / 格式 :.0%），解析 bug 修好后
+    立刻暴露成"占比 1760%"——17.6 被又乘了一次 100。
+    """
     exp, ratio = ctx.primary_exposure, ctx.exposure_ratio
     if not exp or ratio is None:
         return _skip("exposure_focus", "赛道集中官", "R", "无赛道暴露数据（季报持仓未解析）")
-    if ratio >= 0.40:
+    shown = f"{ratio:.1f}%"
+    if ratio >= 40.0:
         return _signal("exposure_focus", "赛道集中官", "R", "bearish", -40.0, 60,
-                       "单一赛道集中", f"首赛道「{exp}」占比 {ratio:.0%} ≥ 40%——基金涨跌将高度绑定单一赛道",
-                       [], [f"{exp} {ratio:.0%}"])
-    if ratio >= 0.15:
+                       "单一赛道集中", f"首赛道「{exp}」占比 {shown} ≥ 40%——基金涨跌将高度绑定单一赛道",
+                       [], [f"{exp} {shown}"])
+    if ratio >= 15.0:
         return _signal("exposure_focus", "赛道集中官", "R", "neutral", 0.0, 55,
-                       "赛道适中", f"首赛道「{exp}」占比 {ratio:.0%}", [], [])
+                       "赛道适中", f"首赛道「{exp}」占比 {shown}", [], [])
     return _signal("exposure_focus", "赛道集中官", "R", "neutral", 0.0, 55,
-                   "敞口分散", f"首赛道「{exp}」占比仅 {ratio:.0%}", [], [])
+                   "敞口分散", f"首赛道「{exp}」占比仅 {shown}", [], [])
 
 
 def judge_style_drift(ctx: PanelContext) -> dict:
@@ -453,21 +459,16 @@ async def _gather_context(db: AsyncSession, fund_id: int) -> PanelContext:
         logger.warning(f"评审团取指数估值失败: {e}")
         valuation_hint = None
 
-    # 暴露标签（exposure_tags JSON 字符串：[{"tag": 名, "ratio": 占比}, ...]）
+    # 暴露标签（实际落库是**字符串**而非 JSON，2026-11-29 修复）：
+    #   "光模块/CPO×3 27.0%, 新能源×2 16.7% (覆盖87%)"
+    # 此前按 JSON 解析永远抛异常被吞，赛道三位评委全部误弃权。
+    # 解析器与周报模块共用（weekly_report_service.parse_exposure）。
     primary_exposure, exposure_ratio, style_drift = None, None, False
-    try:
-        exps = json.loads(fund.exposure_tags or "[]")
-        if exps and isinstance(exps, list):
-            first = exps[0]
-            if isinstance(first, dict):
-                primary_exposure = first.get("tag") or first.get("name")
-                r = first.get("ratio")
-                exposure_ratio = float(r) if r is not None else None
-        drift_flags = json.loads(fund.tags or "[]") if (fund.tags or "").startswith("[") else []
-        style_drift = any("漂移" in str(x) for x in (drift_flags or [])) or \
-            "漂移" in (fund.tags or "")
-    except (json.JSONDecodeError, TypeError, ValueError):
-        pass
+    from backend.services.weekly_report_service import parse_exposure
+    exps = parse_exposure(fund.exposure_tags)
+    if exps:
+        primary_exposure, _n, exposure_ratio = exps[0]   # 首赛道 = 占比最高
+    style_drift = "漂移" in (fund.tags or "")
 
     # 池内同赛道计数
     pool_total = 0

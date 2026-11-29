@@ -14,6 +14,7 @@ from backend.models.fund_quarterly import FundQuarterly
 from backend.services.fund_panel_service import (
     FundPanelService, PanelContext, _consensus, judge_size_health,
     judge_temp_discipline, judge_graham_cross, judge_money_flow,
+    judge_exposure_focus, judge_pool_crowding,
     fund_group_kind, GROUP_WEIGHTS,
 )
 
@@ -75,6 +76,55 @@ class TestJudges:
         assert judge_money_flow(outflow)["signal"] == "bearish"
 
 
+class TestExposureParsingRegression:
+    """2026-11-29 两个连锁 bug 的回归锁定
+
+    ① exposure_tags 实际落库是字符串（"光模块/CPO×3 27.0%, ... (覆盖87%)"）
+       不是 JSON —— 此前按 JSON 解析永远失败，赛道三位评委全部误弃权。
+    ② 解析修好后暴露第二个 bug：占比已是百分数（17.6），旧代码按 0~1 小数
+       用 :.0% 格式化，显示成"占比 1760%"。
+    """
+
+    def test_real_string_format_parsed(self):
+        ctx = _ctx()
+        ctx.primary_exposure = "光模块/CPO"
+        ctx.exposure_ratio = 17.6
+        r = judge_exposure_focus(ctx)
+        assert r["signal"] != "skip", "解析成功后赛道集中官不应弃权"
+        assert "17.6%" in r["reasoning"]
+        assert "1760" not in r["reasoning"], "占比不得被重复乘 100"
+
+    def test_thresholds_in_percent(self):
+        from backend.services.fund_panel_service import PanelContext
+        base = PanelContext(fund=Fund(code="x", name="y", fund_type="otc", status="active"))
+        base.primary_exposure = "半导体"
+        base.exposure_ratio = 39.9
+        assert judge_exposure_focus(base)["signal"] == "neutral"
+        base.exposure_ratio = 40.0
+        assert judge_exposure_focus(base)["signal"] == "bearish"
+        base.exposure_ratio = 14.9
+        assert "占比仅" in judge_exposure_focus(base)["reasoning"]
+
+    @pytest.mark.asyncio
+    async def test_convene_reads_real_exposure_string(self, db_session):
+        """端到端：真实字符串格式的 exposure_tags → 赛道评委投票而非弃权"""
+        fid = await _seed_full_fund(db_session, code="004011", fund_id=105)
+        # _seed_full_fund 用的是 JSON 形态（与真实落库不符）——改成真实字符串格式
+        from sqlalchemy import update as _upd
+        await db_session.execute(
+            _upd(Fund).where(Fund.id == fid).values(
+                exposure_tags="光模块/CPO×3 27.0%, 新能源×2 16.7% (覆盖87%)"))
+        await db_session.commit()
+
+        panel = await FundPanelService.convene(db_session, fid)
+        by = {s["id"]: s for s in panel["signals"]}
+        assert by["exposure_focus"]["signal"] == "neutral"   # 27.0% 落在 15~40% 适中档
+        assert "27.0%" in by["exposure_focus"]["reasoning"]
+        assert "1760" not in by["exposure_focus"]["reasoning"]
+        # 池内同赛道计数也依赖解析：能数出来而非弃权
+        assert by["pool_crowding"]["signal"] != "skip"
+
+
 # ── 共识与类型分组 ───────────────────────────────────────────────────
 
 class TestConsensus:
@@ -117,7 +167,10 @@ async def _seed_full_fund(db, code="016874", fund_id=101):
              status="active", fund_type_official="混合型-偏股",
              benchmark_text="沪深300指数收益率*60%+人民币计价的恒生指数收益率*20%"
                             "+中债-新综合财富(总值)指数收益率*20%",
-             tags="沪深300|恒生|偏股", exposure_tags='[{"tag":"半导体","ratio":0.55}]')
+             tags="沪深300|恒生|偏股",
+             # 真实落库格式是字符串（fund_tag_service.format_exposure），不是 JSON。
+             # 2026-11-29 之前这里写成 JSON —— 测试用了不存在的格式，所以解析 bug 没被测出来。
+             exposure_tags="半导体×6 55.3%, 半导体/算力芯片×2 9.2% (覆盖75%)")
     db.add(f)
     db.add(AnalysisResult(
         fund_id=fund_id, analysis_date=date(2026, 11, 20), weighted_score=2.2,
