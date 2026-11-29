@@ -46,6 +46,7 @@ class TaskScheduler:
             asyncio.create_task(self._register_holiday_sync()),
             asyncio.create_task(self._register_auto_backtest()),
             asyncio.create_task(self._register_advice_backfill()),
+            asyncio.create_task(self._register_weekly_report()),
         ]
         for t in self._startup_tasks:
             t.add_done_callback(_log_task_err)
@@ -56,7 +57,8 @@ class TaskScheduler:
         logger.info("调度器已停止")
 
     # 固定注册任务（start() 时注册，reload_jobs 不得移除）
-    _FIXED_JOB_IDS = {"auto_full_backtest", "holiday_auto_sync", "advice_weekly_backfill"}
+    _FIXED_JOB_IDS = {"auto_full_backtest", "holiday_auto_sync", "advice_weekly_backfill",
+                     "weekly_report"}
 
     async def reload_jobs(self) -> None:
         """从数据库重新加载所有调度任务"""
@@ -589,6 +591,81 @@ class TaskScheduler:
                 message=f"到期建议回填失败: {type(e).__name__}: {e}",
                 category="other",
             )
+
+    async def register_weekly_report_now(self) -> None:
+        """周报配置变更后重新注册（开关 / 时间）；异常只记日志不外抛"""
+        try:
+            await self._register_weekly_report()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"重载周报任务失败: {e}")
+
+    async def _register_weekly_report(self) -> None:
+        """注册基金池周度复盘任务（周六 HH:MM Asia/Shanghai，默认 09:00）
+
+        定在周六而不是周五收盘后：场外基金净值通常当晚才更新，周五 17:00
+        生成会让池内周榜缺最后一天。周六上午净值已落库、盘后数据稳定，
+        且与周六 01:00 的建议回填、周日 00:00 的自动回测错开。
+        开关默认关闭；注册/移除幂等。
+        """
+        from backend.database import async_session_factory
+        from backend.services.weekly_report_service import get_weekly_config
+
+        async with async_session_factory() as session:
+            cfg = await get_weekly_config(session)
+        job_id = "weekly_report"
+        existing = self._scheduler.get_job(job_id)
+        if not cfg["enabled"]:
+            if existing:
+                self._scheduler.remove_job(job_id)
+                logger.info("周度复盘已按开关关闭移除")
+            return
+        hh, mm = cfg["time"].split(":")
+        self._scheduler.add_job(
+            self._run_weekly_report,
+            trigger=CronTrigger(
+                day_of_week="sat", hour=int(hh), minute=int(mm),
+                timezone="Asia/Shanghai",
+            ),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            # NAS 周六重启错过的当天仍补跑；再往后本周数据口径已变，不补
+            misfire_grace_time=6 * 3600,
+        )
+        logger.info(f"已注册周度复盘任务（每周六 {cfg['time']} Asia/Shanghai）")
+
+    async def _run_weekly_report(self) -> None:
+        """执行周度复盘并留存结果（独立 DB 会话）"""
+        from backend.database import async_session_factory
+        from backend.services import weekly_store as ws
+        from backend.services.weekly_report_service import (
+            get_weekly_config, run_weekly_job,
+        )
+
+        async with async_session_factory() as session:
+            cfg = await get_weekly_config(session)
+            result = await run_weekly_job(
+                session,
+                with_policy=cfg["policy"], with_narrate=cfg["narrate"],
+                with_calendar=cfg["calendar"], do_save=cfg["save"],
+            )
+            await ws.save_run(session, result)
+        for err in result.get("errors") or []:
+            logger.warning(f"周度复盘步骤失败: {err}")
+        if result.get("errors"):
+            from backend.services.error_log_service import log_source_failure
+            log_source_failure(
+                module="scheduler.weekly_report",
+                message="周度复盘部分步骤失败",
+                category="data_quality", severity="warning",
+                detail="; ".join(result["errors"])[:400],
+            )
+        logger.info(
+            "周度复盘任务退出: week_end=%s pool=%s errors=%s",
+            result.get("week_end"), result.get("pool_count"),
+            len(result.get("errors") or []),
+        )
 
     async def register_holiday_sync_now(self) -> None:
         """供配置保存后立即重载调休同步任务

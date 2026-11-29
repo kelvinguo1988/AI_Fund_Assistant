@@ -804,3 +804,169 @@ def valuation_history_note(history: list[dict]) -> Optional[dict]:
              if i.get("name") == "沪深300"), None),
         "sample_weeks": len(history) - 1,
     }
+
+
+# -- P3: auto config (same system_config pattern as auto_backtest) -------------
+# Keys live in system_config; enabled defaults to False so that upgrading never
+# starts firing requests or LLM calls on its own.
+WEEKLY_CFG_ENABLED = "weekly_report_enabled"
+WEEKLY_CFG_TIME = "weekly_report_time"          # "HH:MM", Beijing time, Saturday
+WEEKLY_CFG_POLICY = "weekly_report_policy"
+WEEKLY_CFG_NARRATE = "weekly_report_narrate"
+WEEKLY_CFG_CALENDAR = "weekly_report_calendar"
+WEEKLY_CFG_SAVE = "weekly_report_save"
+WEEKLY_DEFAULT_TIME = "09:00"
+
+
+def _cfg_flag(kv: dict, key: str) -> bool:
+    raw = (kv.get(key) or "").strip().lower()
+    return raw in ("true", "1", "yes")
+
+
+def parse_weekly_time(raw) -> tuple[int, int]:
+    """'HH:MM' -> (hour, minute); anything else falls back to the default.
+
+    Raises nothing: a hand-edited config value must not stop the scheduler from
+    registering the job.
+    """
+    text = str(raw or "").strip()
+    try:
+        hh_s, mm_s = text.split(":")
+        hh, mm = int(hh_s), int(mm_s)
+    except ValueError:
+        return 9, 0
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return 9, 0
+    return hh, mm
+
+
+async def get_weekly_config(db) -> dict:
+    from sqlalchemy import select
+
+    from backend.models.system_config import SystemConfig
+
+    rows = (await db.execute(select(SystemConfig))).scalars().all()
+    kv = {r.config_key: (r.config_value or "") for r in rows}
+    hh, mm = parse_weekly_time(kv.get(WEEKLY_CFG_TIME))
+    return {
+        "enabled": _cfg_flag(kv, WEEKLY_CFG_ENABLED),
+        "time": f"{hh:02d}:{mm:02d}",
+        "policy": _cfg_flag(kv, WEEKLY_CFG_POLICY),
+        "narrate": _cfg_flag(kv, WEEKLY_CFG_NARRATE),
+        "calendar": _cfg_flag(kv, WEEKLY_CFG_CALENDAR),
+        "save": _cfg_flag(kv, WEEKLY_CFG_SAVE),
+        "day": "sat",
+    }
+
+
+async def save_weekly_config(db, changes: dict) -> dict:
+    """Write only the keys present in `changes`; unknown keys are ignored.
+
+    Each change is validated by type so a malformed body cannot store a value
+    the scheduler later chokes on.
+    """
+    from sqlalchemy import select
+
+    from backend.models.system_config import SystemConfig
+    from backend.utils.timezone import now_beijing
+
+    flags = {
+        WEEKLY_CFG_ENABLED: "enabled",
+        WEEKLY_CFG_POLICY: "policy",
+        WEEKLY_CFG_NARRATE: "narrate",
+        WEEKLY_CFG_CALENDAR: "calendar",
+        WEEKLY_CFG_SAVE: "save",
+    }
+    updates: dict[str, str] = {}
+    for key, field_name in flags.items():
+        if field_name in changes and isinstance(changes[field_name], bool):
+            updates[key] = str(changes[field_name]).lower()
+    if isinstance(changes.get("time"), str):
+        hh, mm = parse_weekly_time(changes["time"])
+        updates[WEEKLY_CFG_TIME] = f"{hh:02d}:{mm:02d}"
+    if not updates:
+        return await get_weekly_config(db)
+
+    rows = (await db.execute(
+        select(SystemConfig).where(SystemConfig.config_key.in_(list(updates)))
+    )).scalars().all()
+    existing = {r.config_key: r for r in rows}
+    now = now_beijing()
+    for key, value in updates.items():
+        row = existing.get(key)
+        if row is not None:
+            row.config_value = value
+            row.updated_at = now
+        else:
+            db.add(SystemConfig(
+                config_key=key, config_value=value,
+                description="weekly report scheduler", updated_at=now,
+            ))
+    await db.commit()
+    return await get_weekly_config(db)
+
+
+async def run_weekly_job(
+    db, with_policy: bool, with_narrate: bool, with_calendar: bool,
+    do_save: bool, end=None,
+) -> dict:
+    """One scheduled run: collect, optionally narrate/calendar/save, keep the HTML.
+
+    Returns a summary dict for logging and the "last run" endpoint. Every
+    optional step is isolated: a failure there must not discard facts that were
+    already collected (those cost real upstream requests).
+    """
+    from datetime import date as _date
+
+    from backend.services.weekly_calendar import build_calendar, release_events
+    from backend.services.weekly_narrative import narrate
+    from backend.services.weekly_report_render import render_html
+
+    end = end or _date.today()
+    out: dict = {"week_end": end.isoformat(), "errors": []}
+    try:
+        facts = await collect_facts(
+            db, end=end, force=True, with_policy=with_policy,
+        )
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"collect: {type(e).__name__}")
+        return out
+
+    calendar = None
+    if with_calendar:
+        try:
+            from datetime import timedelta as _td
+
+            rel = await release_events(end + _td(days=1), end + _td(days=7))
+            calendar = build_calendar(end, release=rel)
+        except Exception as e:  # noqa: BLE001
+            out["errors"].append(f"calendar: {type(e).__name__}")
+
+    narrative = None
+    if with_narrate:
+        narrative = await narrate(db, facts)
+        if narrative.get("error"):
+            out["errors"].append(f"narrate: {narrative['error']}")
+
+    saved = None
+    if do_save:
+        try:
+            saved = await save_weekly_facts(db, facts)
+            hist = await load_weekly_history(db, limit=60)
+            facts["similar_week"] = valuation_history_note(hist)
+        except Exception as e:  # noqa: BLE001
+            out["errors"].append(f"save: {type(e).__name__}")
+
+    from backend.utils.timezone import now_beijing
+    facts = {**facts, "generated_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S")}
+    out["facts"] = facts
+    out["narrative"] = narrative
+    out["calendar"] = calendar
+    out["saved"] = saved
+    out["pool_count"] = (facts.get("pool") or {}).get("count")
+    out["pool_unavailable"] = (facts.get("pool") or {}).get("unavailable")
+    try:
+        out["html"] = render_html(facts, narrative, calendar)
+    except Exception as e:  # noqa: BLE001
+        out["errors"].append(f"render: {type(e).__name__}")
+    return out

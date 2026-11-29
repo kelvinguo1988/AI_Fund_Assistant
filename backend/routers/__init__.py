@@ -15,6 +15,7 @@ from backend.routers.ai_skill import router as ai_skill_router
 from backend.routers.backtest import router as backtest_router
 from backend.routers.holiday import router as holiday_router
 from backend.routers.position import router as position_router
+from backend.routers.weekly_report import router as weekly_report_router
 
 router = APIRouter()
 
@@ -32,3 +33,4 @@ router.include_router(system_config_router, prefix="/system", tags=["系统配�
 router.include_router(backtest_router, prefix="/backtest", tags=["信号回测"])
 router.include_router(holiday_router, prefix="/holiday", tags=["调休同步"])
 router.include_router(position_router, prefix="/positions", tags=["我的持仓"])
+router.include_router(weekly_report_router, prefix="/weekly-report", tags=["周度复盘"])

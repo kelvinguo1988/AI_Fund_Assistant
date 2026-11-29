@@ -43,6 +43,7 @@ import {
   TravelExplore as ScanIcon,
   AccountBalance as PositionsIcon,
   AutoAwesome as WorkbenchIcon,
+  CalendarMonth as WeeklyIcon,
 } from '@mui/icons-material';
 import { useAppStore } from './store';
 import AIChatWidget from './components/AIChatWidget';
@@ -65,6 +66,7 @@ const SignalBacktest = lazy(() => import('./pages/SignalBacktest'));
 const ReviewPage = lazy(() => import('./pages/ReviewPage'));
 const ETFScanPage = lazy(() => import('./pages/ETFScanPage'));
 const PositionsPage = lazy(() => import('./pages/PositionsPage'));
+const WeeklyReportPage = lazy(() => import('./pages/WeeklyReportPage'));
 const AiWorkbench = lazy(() => import('./pages/AiWorkbench'));
 
 /* ── MUI 主题（红涨绿跌） ─────────────────────────────────────────── */
@@ -146,6 +148,7 @@ const NAV_ITEMS = [
   { key: 'backtest', label: '信号回测', icon: <BacktestIcon />, path: '/backtest' },
   { key: 'etf-scan', label: 'ETF 扫描', icon: <ScanIcon />, path: '/etf-scan' },
   { key: 'review', label: '投资复盘', icon: <ReviewIcon />, path: '/review' },
+  { key: 'weekly-report', label: '周度复盘', icon: <WeeklyIcon />, path: '/weekly-report' },
   { key: 'positions', label: '我的持仓', icon: <PositionsIcon />, path: '/positions' },
   { key: 'ai-workbench', label: 'AI 工作台', icon: <WorkbenchIcon />, path: '/ai-workbench' },
   { key: 'system', label: '系统设置', icon: <SettingsIcon />, path: '/system' },
@@ -308,6 +311,7 @@ const AppLayout: React.FC = () => {
           <Route path="/history" element={<HistoryReports />} />
           <Route path="/backtest" element={<SignalBacktest />} />
           <Route path="/review" element={<ReviewPage />} />
+          <Route path="/weekly-report" element={<WeeklyReportPage />} />
           <Route path="/etf-scan" element={<ETFScanPage />} />
           <Route path="/positions" element={<PositionsPage />} />
           <Route path="/ai-workbench" element={<AiWorkbench />} />
