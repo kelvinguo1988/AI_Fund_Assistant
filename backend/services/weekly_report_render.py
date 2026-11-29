@@ -339,7 +339,8 @@ def render_sector_map(facts: dict) -> str:
     return _card("六、赛道映射：本周强弱行业与我池内基金", body)
 
 
-def render_html(facts: dict, narrative: Optional[dict] = None) -> str:
+def render_html(facts: dict, narrative: Optional[dict] = None,
+                calendar: Optional[dict] = None) -> str:
     """整页组装（唯一导出入口）
 
     narrative: 叙事层结果（weekly_narrative.narrate 的返回）；
@@ -363,6 +364,8 @@ def render_html(facts: dict, narrative: Optional[dict] = None) -> str:
         + render_sector_map(facts)
         + render_policy(facts)
         + render_narrative(narrative)
+        + render_calendar(calendar)
+        + render_similar_week(facts)
         + '<div class="card warn"><h2 style="border-color:#e8851a">说明与风险</h2>'
           '<ul style="margin:0;padding-left:18px;font-size:13.5px;line-height:1.8">'
           '<li>本报告只陈述已发生的事实，不预测涨跌、不给出买卖方向。</li>'
@@ -443,4 +446,76 @@ def render_narrative(narr: Optional[dict]) -> str:
         f'<div style="line-height:1.95;font-size:14.5px">{safe}</div>'
         + (f'<p class="note">由 {esc(model)} 基于本页事实数据生成；仅组织与解释，'
            '不预测涨跌、不给出买卖方向。</p>' if model else ""),
+    )
+
+
+# ── P2：下周事件日历 ────────────────────────────────────────────────
+
+_CONF_BADGE = {
+    "rule": ('<span class="chip s">规律推算</span>',),
+    "table": ('<span class="chip w">官方会议日历</span>',),
+}
+
+
+def render_calendar(cal: Optional[dict]) -> str:
+    """下周事件日历 —— 每个事件标注来源（规律推算 / 人工维护表 / 数据源）
+
+    cal=None 表示未启用。解禁来自数据源、事件来自规则或表，分别标注，
+    不混为"都是确定会发生的事"。
+    """
+    if not cal:
+        return ""
+    rng = cal.get("range") or ["", ""]
+    events = cal.get("events") or []
+    rows = ""
+    for e in events:
+        badge = _CONF_BADGE.get(e.get("confidence"), ("",))[0]
+        rows += (
+            f'<tr><td style="white-space:nowrap">{esc(e["date"][5:])}</td>'
+            f'<td><b>{esc(e["title"])}</b><br><span class="dim">{esc(e.get("detail") or "")}</span></td>'
+            f'<td style="white-space:nowrap">{badge}</td></tr>'
+        )
+    body = ""
+    if rows:
+        body += (
+            '<table><tr><th style="width:16%">日期（北京时间）</th><th>事件</th>'
+            '<th style="width:20%">来源</th></tr>' + rows + '</table>'
+        )
+    else:
+        body += '<p class="na">下周无规律可推算 / 日历内已知的宏观事件</p>'
+
+    rel = cal.get("release")
+    if rel and rel.get("total_count") is not None:
+        days = "、".join(
+            f'{d["date"][5:]} {d["count"]} 家' + (f'（{d["value_yi"]:.1f} 亿）' if d["value_yi"] else "")
+            for d in rel["days"]
+        )
+        body += (
+            f'<p class="note"><b>下周解禁（数据源）：</b>共 {rel["total_count"]} 家、'
+            f'实际解禁市值约 {rel["total_value"]:.2f} 亿元。逐日：{esc(days)}。'
+            f'<span class="dim">{esc(rel.get("note") or "")}</span></p>'
+        )
+    elif rel and rel.get("note"):
+        body += f'<p class="note"><b>下周解禁：</b>{esc(rel["note"])}</p>'
+    body += f'<p class="note">{esc(cal.get("note") or "")}</p>'
+    return _card(f'八、下周事件日历（{esc(rng[0])} ~ {esc(rng[1])}）', body)
+
+
+def render_similar_week(facts: dict) -> str:
+    """历史上 PB 分位最接近的一周（只报事实，不推断之后走势）"""
+    sw = facts.get("similar_week")
+    if not sw:
+        return ""
+    pct = sw.get("hs300_weekly_pct")
+    val = ('—' if pct is None
+           else f'<span class="{"up" if pct > 0 else "down"}">{pct:+.2f}%</span>')
+    return _card(
+        "历史对照：上一次 PB 分位在这个位置是哪一周",
+        f'<table><tr><th>周末日期</th><th class="num">全A PB 历史分位</th>'
+        f'<th class="num">当周沪深300 周涨跌</th></tr>'
+        f'<tr><td>{esc(sw.get("week_end") or "")}</td>'
+        f'<td class="num">{sw.get("pb_pct_all")}%</td><td class="num">{val}</td></table>'
+        f'<p class="note">在已有的 {sw.get("sample_weeks", 0)} 周历史里，'
+        '分位与本周最接近的一周。<b>这只是事实对照，'
+        '不是"之后会重演"的推断</b>；历史周数少时参考价值有限。</p>',
     )

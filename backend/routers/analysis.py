@@ -568,6 +568,8 @@ async def weekly_report(
     force: bool = Query(False, description="突破 1h 缓存重新采集（约 10+ 请求，慎用）"),
     policy: bool = Query(False, description="采集新闻联播政策信号（本周每天 1 请求）"),
     narrate: bool = Query(False, description="生成 AI 综述（调用 LLM，带数字回查）"),
+    calendar: bool = Query(False, description="下周事件日历（规律推算+会议日历表+解禁，解禁 1 请求）"),
+    save: bool = Query(False, description="本周精简事实并入历史（每周一条，用于相似分位周对照）"),
     db: AsyncSession = Depends(get_db),
 ):
     """基金池周度复盘 — 事实层（指数/板块/资金流/情绪/估值 + 池内周榜 + 赛道映射）
@@ -576,6 +578,8 @@ async def weekly_report(
     两个可选增强（默认关闭，防封 + 零 LLM 成本）：
     - policy=true：新闻联播政策信号（本周每天 1 请求）
     - narrate=true：AI 综述（调用系统设置的 LLM，输出做数字回查并标注未核实数字）
+    - calendar=true：下周事件日历（非农按规律推算 / FOMC 按官方会议日历表 / 解禁取数据源；
+      每个事件标注来源，无稳定来源的事件不收录）
     默认 html 返回可视化页面；fmt=json 返回结构化事实。
     """
     from datetime import date as _date
@@ -603,9 +607,28 @@ async def weekly_report(
     if narrate:
         from backend.services.weekly_narrative import narrate as _narrate
         narrative = await _narrate(db, facts)
+    cal = None
+    if calendar:
+        from backend.services.weekly_calendar import build_calendar, release_events
+        from datetime import timedelta as _td
+
+        rel = await release_events(end + _td(days=1), end + _td(days=7))
+        cal = build_calendar(end, release=rel)
+    saved = None
+    if save:
+        try:
+            saved = await wrs.save_weekly_facts(db, facts)
+        except Exception as e:  # 落库失败不影响报告本身
+            logger.warning(f"周度 facts 落库失败: {type(e).__name__}: {e}")
+            saved = {"error": type(e).__name__}
+        if not saved.get("error"):
+            hist = await wrs.load_weekly_history(db, limit=60)
+            facts["similar_week"] = wrs.valuation_history_note(hist)
+            saved["history_weeks"] = len(hist)
     if fmt == "json":
-        return ApiResponse(data={"facts": facts, "narrative": narrative})
-    return HTMLResponse(render_html(facts, narrative))
+        return ApiResponse(data={"facts": facts, "narrative": narrative,
+                                 "calendar": cal, "saved": saved})
+    return HTMLResponse(render_html(facts, narrative, cal))
 
 
 # ── 收益口径（Q11：净值复权 / 基准股息，两个键即两条回滚路径）───────────

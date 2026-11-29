@@ -569,7 +569,9 @@ async def collect_facts(
 
     sec_rows = sectors.get("rows") or []
     facts = {
-        "week_end": key,
+        # week_end 必须是纯日期：缓存键 key 带 "|p" 后缀，
+        # 曾把历史落库的周键污染成 "2026-11-29|p"（同一周存成两条）
+        "week_end": end.isoformat(),
         "week_range": [_d.isoformat() for _d in week_window(end)],
         "generated_at": None,  # 由入口填（北京时间）
         "indices": indices,
@@ -689,4 +691,116 @@ async def fetch_policy_signals(end: date) -> dict:
             "新闻联播标题级摘录（含关键词匹配，未做内容解读）；"
             "标题在并不等于政策落地，需以官方原文为准"
         ),
+    }
+
+
+# ── P2：周度 facts 历史落库 ─────────────────────────────────────────
+#
+# 复用项目通用 KV 缓存（fund_cache_service.get/set_cached_json）：一个键存
+# {week_end: 精简 facts} 的字典，与现有 extended_detail 的用法同构，
+# 不新建表。落库的是精简版（指数周涨跌/板块榜/资金流累计/情绪/估值/池内榜），
+# 不含逐日明细——每周几 KB。
+#
+# 用途：有了历史才能回答"上一次 PB 分位在这个位置是哪周、之后怎样"这类问题；
+# 也是后续做周度观点回看的数据基础。只存事实，不存 LLM 叙事（叙事有编造风险，
+# 且可由 facts 重新生成）。
+
+WEEKLY_FACTS_KEY = "weekly_facts"
+WEEKLY_FACTS_MAX_WEEKS = 260   # 5 年，防止无限增长
+
+_SLIM_POOL_N = 10
+
+
+def slim_facts_for_storage(facts: dict) -> dict:
+    """facts → 落库精简版（纯函数；去掉逐日明细与大数组）"""
+    def top(rows, n=_SLIM_POOL_N):
+        return [
+            {k: r.get(k) for k in ("name", "code", "pct", "weekly_pct") if k in r}
+            for r in (rows or [])[:n]
+        ]
+    flow = facts.get("fund_flow") or {}
+    return {
+        "week_end": facts.get("week_end"),
+        "indices": [
+            {"name": i.get("name"), "weekly_pct": i.get("weekly_pct"),
+             "last_close": i.get("last_close")}
+            for i in facts.get("indices") or []
+        ],
+        "sectors": {
+            "top": top((facts.get("sectors") or {}).get("top"), 5),
+            "bottom": top((facts.get("sectors") or {}).get("bottom"), 5),
+            "count": (facts.get("sectors") or {}).get("count"),
+        },
+        "fund_flow": {
+            "weekly_total": flow.get("weekly_total"),
+            "weekly_by_tier": flow.get("weekly_by_tier"),
+        },
+        "sentiment": {
+            k: (facts.get("sentiment") or {}).get(k)
+            for k in ("date", "limit_up_count", "prev_limit_up_avg_pct")
+        },
+        "valuation": facts.get("valuation"),
+        "pool": {
+            "top": top((facts.get("pool") or {}).get("top")),
+            "bottom": top((facts.get("pool") or {}).get("bottom")),
+            "count": (facts.get("pool") or {}).get("count"),
+        },
+    }
+
+
+async def save_weekly_facts(db, facts: dict) -> dict:
+    """把本周精简 facts 并入历史（同 week_end 覆盖）→ {weeks, saved_week}"""
+    from backend.services.fund_cache_service import get_cached_json, set_cached_json
+
+    week_end = facts.get("week_end")
+    if not week_end:
+        return {"weeks": 0, "saved_week": None}
+    history, _ = await get_cached_json(db, WEEKLY_FACTS_KEY)
+    if not isinstance(history, dict):
+        history = {}
+    history[week_end] = slim_facts_for_storage(facts)
+    # 超上上限时丢最旧的几周（键是 ISO 日期，字典序即时间序）
+    if len(history) > WEEKLY_FACTS_MAX_WEEKS:
+        for k in sorted(history)[: len(history) - WEEKLY_FACTS_MAX_WEEKS]:
+            history.pop(k, None)
+    await set_cached_json(db, WEEKLY_FACTS_KEY, history)
+    return {"weeks": len(history), "saved_week": week_end}
+
+
+async def load_weekly_history(db, limit: int = 12) -> list[dict]:
+    """读最近 N 周的精简 facts（时间升序，旧→新）"""
+    from backend.services.fund_cache_service import get_cached_json
+
+    history, _ = await get_cached_json(db, WEEKLY_FACTS_KEY)
+    if not isinstance(history, dict) or not history:
+        return []
+    keys = sorted(history)[-limit:]
+    return [history[k] for k in keys]
+
+
+def valuation_history_note(history: list[dict]) -> Optional[dict]:
+    """历史上与本周 PB 分位最接近的一周（纯函数）
+
+    只找"分位最接近"并如实报出对方当时的上证指数与周涨跌——
+    不推断"之后怎样"（样本少时那就是对噪声做回测）。样本 < 4 周不出结论。
+    """
+    if len(history) < 4:
+        return None
+    cur = history[-1]
+    cur_pb = (cur.get("valuation") or {}).get("pb_pct_all")
+    if cur_pb is None:
+        return None
+    prior = [h for h in history[:-1]
+             if (h.get("valuation") or {}).get("pb_pct_all") is not None]
+    if not prior:
+        return None
+    nearest = min(prior, key=lambda h: abs(
+        (h["valuation"]["pb_pct_all"]) - cur_pb))
+    return {
+        "week_end": nearest.get("week_end"),
+        "pb_pct_all": nearest["valuation"]["pb_pct_all"],
+        "hs300_weekly_pct": next(
+            (i.get("weekly_pct") for i in nearest.get("indices") or []
+             if i.get("name") == "沪深300"), None),
+        "sample_weeks": len(history) - 1,
     }

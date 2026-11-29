@@ -252,21 +252,101 @@ async def test_weekly_report_endpoint(db_session, monkeypatch):
     wrs.reset_cache()
 
     resp = await weekly_report(fmt="html", week_end="2026-11-29", force=False,
-                               policy=False, narrate=False, db=db_session)
+                               policy=False, narrate=False, calendar=False, save=False, db=db_session)
     assert isinstance(resp, HTMLResponse)
     assert "基金池周度复盘" in resp.body.decode()
     assert seen["with_policy"] is False, "默认不采政策信号（防封）"
 
     # JSON 结构：{facts, narrative}；未开叙事时 narrative 为 None
     resp = await weekly_report(fmt="json", week_end=None, force=False,
-                               policy=True, narrate=False, db=db_session)
+                               policy=True, narrate=False, calendar=False, save=False, db=db_session)
     assert resp.data["facts"]["week_range"] == ["2026-11-23", "2026-11-29"]
     assert resp.data["facts"]["generated_at"]   # 入口填北京时间
     assert resp.data["narrative"] is None
+    assert resp.data["calendar"] is None   # 未开启日历
     assert seen["with_policy"] is True, "policy=true 应透传到采集层"
 
     import fastapi
     with pytest.raises(fastapi.HTTPException) as ei:
         await weekly_report(fmt="html", week_end="2026/11/29", force=False,
-                            policy=False, narrate=False, db=db_session)
+                            policy=False, narrate=False, calendar=False, save=False, db=db_session)
     assert ei.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_weekly_report_save_and_similar(db_session, monkeypatch):
+    """save=true → 精简 facts 落库 + 历史足够时出相似周对照"""
+    from backend.routers.analysis import weekly_report
+
+    def _f(week_end, pb):
+        return {"week_end": week_end, "week_range": ["2026-11-23", "2026-11-29"],
+                "indices": [{"name": "沪深300", "weekly_pct": 2.74, "last_close": 4063.06,
+                             "daily": []}],
+                "valuation": {"pb_pct_all": pb},
+                "fund_flow": {}, "sentiment": {}, "pool": {}, "sectors": {}}
+
+    # 先存 4 周历史（不经 endpoint）
+    for wk, pb in (("2026-11-01", 30.0), ("2026-11-08", 28.0),
+                   ("2026-11-15", 17.2), ("2026-11-22", 25.0)):
+        await wrs.save_weekly_facts(db_session, _f(wk, pb))
+
+    async def _fake(db, end=None, force=False, with_policy=False):
+        return _f("2026-11-29", 16.5)
+
+    monkeypatch.setattr("backend.services.weekly_report_service.collect_facts", _fake)
+
+    resp = await weekly_report(fmt="json", week_end="2026-11-29", force=False,
+                               policy=False, narrate=False, calendar=False,
+                               save=True, db=db_session)
+    assert resp.data["saved"]["weeks"] == 5
+    assert resp.data["saved"]["saved_week"] == "2026-11-29"
+    assert resp.data["saved"]["history_weeks"] == 5
+    sw = resp.data["facts"]["similar_week"]
+    assert sw["week_end"] == "2026-11-15"          # 17.2 最接近 16.5
+    assert sw["hs300_weekly_pct"] == 2.74             # 历史周的沪深300 周涨跌
+
+    # 未开启 save 时不落库、不出对照
+    resp = await weekly_report(fmt="json", week_end=None, force=False,
+                               policy=False, narrate=False, calendar=False,
+                               save=False, db=db_session)
+    assert resp.data["saved"] is None
+    assert "similar_week" not in resp.data["facts"]
+
+
+@pytest.mark.asyncio
+async def test_week_end_is_pure_date_with_policy(db_session, monkeypatch):
+    """回归：开启政策采集时缓存键带 "|p" 后缀，
+    week_end 不能被污染成 "2026-11-29|p"（否则历史落库同一周存两条）"""
+    async def _none(*a, **k):
+        return []
+    async def _empty_flow(end):
+        return {"days": [], "weekly_total": None}
+    async def _empty_sent(end):
+        return {"limit_up_count": None}
+    async def _empty_val():
+        return {"pb_pct_all": None}
+    async def _empty_sector():
+        return {"rows": [], "source_note": ""}
+    async def _empty_policy(end):
+        return {"items": [], "note": ""}
+
+    monkeypatch.setattr(wrs, "fetch_indices", _none)
+    monkeypatch.setattr(wrs, "fetch_pool_weekly", _none)
+    monkeypatch.setattr(wrs, "fetch_sector_rank", _empty_sector)
+    monkeypatch.setattr(wrs, "fetch_sector_snapshot", _empty_sector)
+    monkeypatch.setattr(wrs, "fetch_market_fund_flow", _empty_flow)
+    monkeypatch.setattr(wrs, "fetch_sentiment", _empty_sent)
+    monkeypatch.setattr(wrs, "fetch_market_valuation", _empty_val)
+    monkeypatch.setattr(wrs, "fetch_policy_signals", _empty_policy)
+    wrs.reset_cache()
+
+    facts = await wrs.collect_facts(db_session, end=date(2026, 11, 29), with_policy=True)
+    assert facts["week_end"] == "2026-11-29"
+    assert "|" not in facts["week_end"]
+    # 落库键也是纯日期
+    r = await wrs.save_weekly_facts(db_session, facts)
+    assert r["saved_week"] == "2026-11-29"
+    # 带不带政策是两份缓存，互不覆盖
+    await wrs.collect_facts(db_session, end=date(2026, 11, 29), with_policy=False)
+    assert facts["policy"] is not None       # 第二次调用没把第一份的政策块冲掉
+    wrs.reset_cache()

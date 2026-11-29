@@ -1,0 +1,107 @@
+"""周报叙事层回归 — 数字回查 / 标注 / 政策过滤 / 叙事降级（零网络零 LLM）"""
+
+import sys, os
+from datetime import date
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from backend.services import weekly_narrative as wn
+from backend.services import weekly_report_service as wrs
+
+
+def _facts(week_end, pb_pct, hs300, limit_up):
+    return {
+        "week_end": week_end,
+        "indices": [{"name": "沪深300", "weekly_pct": hs300, "last_close": 4000.0,
+                   "daily": [{"date": week_end, "pct": 1.0}]},
+                  {"name": "cyb", "weekly_pct": 3.0, "last_close": 2400.0}],
+        "fund_flow": {"weekly_total": 100.0, "weekly_by_tier": {"a": 1.0},
+                   "days": [{"date": week_end}]},
+        "valuation": {"date": week_end, "pb": 2.2, "pb_pct_all": pb_pct,
+                   "pb_pct_10y": 10.0},
+        "sentiment": {"date": week_end, "limit_up_count": limit_up,
+                   "prev_limit_up_avg_pct": 1.0, "note": "x"},
+        "pool": {"top": [{"code": "1", "name": "a", "weekly_pct": 9.0, "error": None}],
+               "bottom": [], "count": 1, "unavailable": 0},
+        "sectors": {"top": [{"name": "s", "pct": 5.0, "net_flow": 1.0}],
+                 "bottom": [], "count": 90, "all_up": False},
+    }
+
+
+class TestSlim:
+    def test_strips_daily_and_noise(self):
+        slim = wrs.slim_facts_for_storage(_facts("2026-11-29", 16.5, 2.74, 417))
+        assert slim["week_end"] == "2026-11-29"
+        assert "daily" not in slim["indices"][0]          # 逐日明细不落库
+        assert "days" not in slim["fund_flow"]
+        assert "note" not in slim["sentiment"]            # 文案不落库
+        assert "error" not in slim["pool"]["top"][0]
+        assert slim["valuation"]["pb_pct_all"] == 16.5
+        assert slim["indices"][0]["weekly_pct"] == 2.74
+
+
+class TestStore:
+    @pytest.mark.asyncio
+    async def test_save_load_and_overwrite(self, db_session):
+        r = await wrs.save_weekly_facts(db_session, _facts("2026-11-15", 20.0, 1.0, 100))
+        assert r == {"weeks": 1, "saved_week": "2026-11-15"}
+        await wrs.save_weekly_facts(db_session, _facts("2026-11-22", 18.0, -1.0, 200))
+        # 同周重存 = 覆盖，不重复
+        r = await wrs.save_weekly_facts(db_session, _facts("2026-11-22", 17.0, -1.0, 200))
+        assert r["weeks"] == 2
+        hist = await wrs.load_weekly_history(db_session)
+        assert [h["week_end"] for h in hist] == ["2026-11-15", "2026-11-22"]
+        assert hist[1]["valuation"]["pb_pct_all"] == 17.0
+
+    @pytest.mark.asyncio
+    async def test_empty_history(self, db_session):
+        assert await wrs.load_weekly_history(db_session) == []
+        assert await wrs.save_weekly_facts(db_session, {}) == {"weeks": 0, "saved_week": None}
+
+
+class TestSimilarWeek:
+    def _hist(self):
+        return [wrs.slim_facts_for_storage(f) for f in [
+            _facts("2026-10-25", 50.0, 1.0, 100),
+            _facts("2026-11-01", 30.0, 2.0, 150),
+            _facts("2026-11-08", 40.0, -1.0, 120),
+            _facts("2026-11-15", 17.2, 3.0, 300),
+            _facts("2026-11-29", 16.5, 2.74, 417),
+        ]]
+
+    def test_finds_nearest_prior_week(self):
+        sw = wrs.valuation_history_note(self._hist())
+        assert sw["week_end"] == "2026-11-15"      # 17.2 最接近 16.5
+        assert sw["pb_pct_all"] == 17.2
+        assert sw["hs300_weekly_pct"] == 3.0
+        assert sw["sample_weeks"] == 4
+
+    def test_never_matches_current_week(self):
+        """当周不能匹配到自己（否则是平常恒真）"""
+        h = self._hist()
+        h[-1]["valuation"]["pb_pct_all"] = 0.0
+        sw = wrs.valuation_history_note(h)
+        assert sw["week_end"] != "2026-11-29"
+
+    def test_too_few_weeks_no_conclusion(self):
+        h = self._hist()[:3]
+        assert wrs.valuation_history_note(h) is None
+
+    def test_missing_current_pb(self):
+        h = self._hist()
+        h[-1]["valuation"]["pb_pct_all"] = None
+        assert wrs.valuation_history_note(h) is None
+
+
+class TestCap:
+    @pytest.mark.asyncio
+    async def test_oldest_weeks_trimmed(self, db_session, monkeypatch):
+        monkeypatch.setattr(wrs, "WEEKLY_FACTS_MAX_WEEKS", 3)
+        for wk, pb in (("2026-11-01", 30.0), ("2026-11-08", 28.0),
+                    ("2026-11-15", 20.0), ("2026-11-22", 18.0)):
+            r = await wrs.save_weekly_facts(db_session, _facts(wk, pb, 1.0, 100))
+        assert r["weeks"] == 3                       # 不超上限
+        hist = await wrs.load_weekly_history(db_session)
+        assert [h["week_end"] for h in hist] == ["2026-11-08", "2026-11-15", "2026-11-22"]
