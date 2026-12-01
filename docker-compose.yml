@@ -19,9 +19,9 @@ services:
       context: ./backend
       dockerfile: Dockerfile
       args:
-        # QNAP 在国内，本地构建走阿里云镜像；CI 海外 runner 不传参（默认官方源）
-        APT_MIRROR_HOST: mirrors.aliyun.com
-        PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
+        # QNAP 在国内，本地构建走清华镜像；CI 海外 runner 不传参（默认官方源）
+        APT_MIRROR_HOST: mirrors.tuna.tsinghua.edu.cn
+        PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
         # 顶栏版本显示的 git 短哈希（deploy.sh 构建前自动导出）
         APP_BUILD_SHA: ${APP_BUILD_SHA:-}
     container_name: fund-quant-backend
@@ -68,6 +68,9 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        # 国内（QNAP）构建走清华 npm 源；CI 不传参走官方源
+        NPM_REGISTRY: https://registry.npmmirror.com
     container_name: fund-quant-frontend
     restart: unless-stopped
     ports:

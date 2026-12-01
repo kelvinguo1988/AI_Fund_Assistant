@@ -1,13 +1,16 @@
-# syntax=docker/dockerfile:1
 # ============================================================================
 # 基金量化交易系统 — 后端 Dockerfile
 # 基于 python:3.9-slim，适配 SQLAlchemy 2.0 + aiosqlite
 #
 # 镜像源策略（ARG 控制，默认官方源）：
 #   - GitHub Actions runner 在海外，走 deb.debian.org / pypi.org 才有速度
-#   - 国内设备（QNAP）本地构建时在 docker-compose.yml 传参切阿里云：
-#       APT_MIRROR_HOST=mirrors.aliyun.com
-#       PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+#   - 国内设备（QNAP）本地构建时在 docker-compose.yml 传参切清华源：
+#       APT_MIRROR_HOST=mirrors.tuna.tsinghua.edu.cn
+#       PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+#
+# 注意：本文件刻意不使用 `# syntax=docker/dockerfile:1`。
+# 该指令会让 buildkit 先去 docker.io 拉前端镜像，QNAP 上解析超时直接构建
+# 失败；而本文件没有 heredoc / RUN --mount，用不到新版前端语法。
 # ============================================================================
 
 FROM python:3.9-slim AS base

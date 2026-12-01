@@ -9,11 +9,15 @@ FROM node:20-alpine AS build
 
 WORKDIR /app
 
+# npm registry 可覆盖：国内（QNAP）构建时在 docker-compose.yml 传清华源，
+# 官方源在 NAS 上实测要 6 分钟，清华源通常几十秒。CI 不传参走默认官方源。
+ARG NPM_REGISTRY=https://registry.npmjs.org
+
 # 先复制 package*.json 利用 Docker 缓存层
 COPY package.json ./
 
 # 安装依赖
-RUN npm install
+RUN npm install --registry=${NPM_REGISTRY}
 
 # 复制源代码
 COPY . .

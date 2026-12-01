@@ -159,6 +159,46 @@ docker compose -f docker-compose.qnap.yml up -d
 解析到 `/tmp/`），换机器部署时改这几行即可；镜像包若保持 GHCR 默认的 private，生产机要先
 `docker login ghcr.io`（PAT 需 `read:packages`）再 pull。
 
+### NAS 本地构建（QNAP，无 GHCR / 无 git）
+
+没有外网或不想走 GHCR 时，可以在 NAS 上直接 `docker compose build`。两个坑必须处理：
+
+1. **镜像源**。`docker-compose.yml` 的构建参数已默认清华源
+   （apt `mirrors.tuna.tsinghua.edu.cn` / pip `pypi.tuna.tsinghua.edu.cn` /
+   npm `registry.npmmirror.com`）。实测 NAS 上 npm 官方源要 6 分钟，镜像源几十秒。
+2. **基础镜像**。`python:3.9-slim` / `node:20-alpine` / `nginx:alpine` 走 docker.io 在
+   QNAP 上解析元数据会超时。先把它们从 `docker.m.daocloud.io/library/` 拉下来并打上官方 tag：
+
+```bash
+docker pull docker.m.daocloud.io/library/python:3.9-slim
+docker tag  docker.m.daocloud.io/library/python:3.9-slim python:3.9-slim
+# node:20-alpine / nginx:alpine 同理
+```
+
+`backend/Dockerfile` 刻意**不使用** `# syntax=docker/dockerfile:1` —— 该指令会让 buildkit 先联网拉
+前端镜像，QNAP 上直接失败；而 Dockerfile 里没有 heredoc / `RUN --mount`，用不到新语法。
+
+若宿主机 8000 端口已被别的容器占用，用一份不提交 git 的 override 换端口（`!override` 不能省，
+compose 对 `ports` 是追加语义）：
+
+```yaml
+# docker-compose.nas.yml
+services:
+  backend:
+    ports: !override
+      - "32803:8000"
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.nas.yml up -d
+```
+
+版本号徽标靠构建参数注入（NAS 无 git，`.git_sha` 不会自动生成）：
+
+```bash
+docker compose build --build-arg APP_BUILD_SHA=$(git rev-parse --short HEAD)
+```
+
 ### 本地开发
 
 ```bash
