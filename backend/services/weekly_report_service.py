@@ -45,6 +45,18 @@ def week_window(d: Optional[date] = None) -> tuple[date, date]:
     return monday, monday + timedelta(days=6)
 
 
+def filed_week_end(today: Optional[date] = None) -> date:
+    """本周报告的归档键：所在自然周的周日
+
+    调度入口和「立即生成」入口必须算出同一个键。此前调度入口不传 end
+    （= 生成当天，周六），手动入口传周日：同一周会存成两个文件、周度
+    历史落两条，下周事件日历的窗口也错开一天。周六取周日不影响数据——
+    各采集器以 end 截断，周日没有交易日。
+    """
+    today = today or date.today()
+    return today + timedelta(days=6 - today.weekday())
+
+
 def week_close_dates(trade_dates: list[str], end: date) -> tuple[Optional[str], Optional[str]]:
     """周涨跌的两端：上周最后一个交易日收盘 → 本周截至 end 的最后一个交易日收盘
 
@@ -147,6 +159,19 @@ def rank_extremes(
     valid = [r for r in rows if r.get(key) is not None]
     valid.sort(key=lambda r: r[key], reverse=True)
     return valid[:n], list(reversed(valid[-n:])) if len(valid) > n else []
+
+
+def pool_ranking(
+    rows: list[dict], n: int = RANK_TOP_N,
+) -> tuple[list[dict], list[dict]]:
+    """池内周榜 → (前 n, 后 n)；周涨跌为 None 的剔除，不进任何一侧
+
+    rows 已按周涨跌降序、None 在后（fetch_pool_weekly 的排序）。直接切
+    rows[-n:] 会把算不出周涨跌的那只当成跌幅榜最后一名渲染成"—"
+    （2026-12-06 那期实测）。
+    """
+    ranked = [r for r in rows if r.get("weekly_pct") is not None]
+    return ranked[:n], list(reversed(ranked[-n:])) if ranked else []
 
 
 # ── 市场层采集（每个采集器独立 try：单项失败不拖垮整份周报）──────────
@@ -568,6 +593,7 @@ async def collect_facts(
         r["exposure"] = expo_by_code.get(r["code"], [])
 
     sec_rows = sectors.get("rows") or []
+    pool_top, pool_bottom = pool_ranking(pool)
     facts = {
         # week_end 必须是纯日期：缓存键 key 带 "|p" 后缀，
         # 曾把历史落库的周键污染成 "2026-11-29|p"（同一周存成两条）
@@ -596,8 +622,8 @@ async def collect_facts(
         "valuation": valuation,
         "policy": policy,   # None = 未启用采集（区别于采集后为空列表）
         "pool": {
-            "top": pool[:RANK_TOP_N],
-            "bottom": list(reversed(pool[-RANK_TOP_N:])) if pool else [],
+            "top": pool_top,
+            "bottom": pool_bottom,
             "count": len(pool),
             "unavailable": sum(1 for r in pool if r["weekly_pct"] is None),
         },

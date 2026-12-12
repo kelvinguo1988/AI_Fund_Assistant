@@ -81,6 +81,54 @@ class TestStore:
         st = wst.save_run(_result("2026-11-29"))
         assert st["ok"] is False and st["errors"][0].startswith("store:")
 
+    def test_list_mtime_is_beijing_even_when_process_tz_is_utc(self):
+        """镜像无 tzdata 时进程本地时区是 UTC，列表时间不能跟着早 8 小时（NAS 实测）"""
+        import os
+        import time as _time
+        from datetime import datetime, timedelta, timezone
+
+        if not hasattr(_time, "tzset"):
+            pytest.skip("需要 tzset 才能模拟容器的 UTC 进程时区")
+        wst.save_run(_result("2026-11-29"))
+        path = os.path.join(wst._base_dir(), "weekly_report_2026-11-29.html")
+        ts = datetime(2026, 12, 5, 22, 25, 56,
+                      tzinfo=timezone(timedelta(hours=8))).timestamp()
+        os.utime(path, (ts, ts))
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "UTC"
+        _time.tzset()
+        try:
+            assert _time.localtime(ts).tm_hour == 14     # 前提：进程此刻是 UTC
+            assert wst.list_reports()[0]["mtime"] == "2026-12-05 22:25:56"
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            _time.tzset()
+
+
+class TestFiling:
+    """归档键与池内榜单的纯函数口径"""
+
+    def test_filed_week_end_is_that_weeks_sunday(self):
+        from datetime import timedelta
+
+        monday = date(2026, 12, 7)
+        for i in range(7):
+            assert wrs.filed_week_end(monday + timedelta(days=i)) == date(2026, 12, 13)
+
+    def test_pool_ranking_drops_funds_without_weekly_pct(self):
+        rows = [{"code": "a", "weekly_pct": 3.0}, {"code": "b", "weekly_pct": 2.0},
+                {"code": "c", "weekly_pct": 1.0}, {"code": "x", "weekly_pct": None}]
+        top, bottom = wrs.pool_ranking(rows, n=2)
+        assert [r["code"] for r in top] == ["a", "b"]
+        assert [r["code"] for r in bottom] == ["c", "b"]   # "x" 不再以"—"垫底
+
+    def test_pool_ranking_all_missing_is_empty(self):
+        assert wrs.pool_ranking([{"code": "x", "weekly_pct": None}]) == ([], [])
+        assert wrs.pool_ranking([]) == ([], [])
+
 
 class TestConfig:
     @pytest.mark.asyncio
@@ -198,6 +246,49 @@ class TestScheduler:
         job = sched._scheduler.get_job("weekly_report")
         assert job is not None
         assert {f.name: str(f) for f in job.trigger.fields}["hour"] == "9"
+
+    @pytest.mark.asyncio
+    async def test_scheduled_run_persists_report_and_status(self, db_session, monkeypatch):
+        """跑真正的定时任务函数体。2026-12-12 线上：落盘那行 TypeError，报告
+        渲染完就被丢掉——此前没有任何用例执行到这一行。"""
+        import backend.database as db_mod
+        from backend.scheduler import task_scheduler as ts_mod
+
+        seen = {}
+
+        async def _job(db, with_policy, with_narrate, with_calendar, do_save, end=None):
+            seen["end"] = end
+            # 与真实 run_weekly_job 一致：不传 end 也能跑，保证用例走到落盘那行
+            return _result((end or date.today()).isoformat())
+        monkeypatch.setattr(wrs, "run_weekly_job", _job)
+        monkeypatch.setattr(db_mod, "async_session_factory", self._factory(db_session))
+        sched = ts_mod.TaskScheduler.__new__(ts_mod.TaskScheduler)
+        await sched._run_weekly_report()
+
+        assert seen["end"].weekday() == 6            # 与「立即生成」同一个归档键
+        st = wst.read_status()
+        assert st["has_report"] is True and st["ok"] is True
+        assert wst.read_report(seen["end"].isoformat()) == "<html>x</html>"
+
+    @pytest.mark.asyncio
+    async def test_scheduled_run_failure_is_logged_not_raised(self, db_session, monkeypatch):
+        """任务体抛异常要进 error_logs（告警铃能看见），不能只留在容器日志里"""
+        import backend.database as db_mod
+        import backend.services.error_log_service as err_mod
+        from backend.scheduler import task_scheduler as ts_mod
+
+        async def _job(*a, **k):
+            raise RuntimeError("boom")
+        monkeypatch.setattr(wrs, "run_weekly_job", _job)
+        monkeypatch.setattr(db_mod, "async_session_factory", self._factory(db_session))
+        logged = []
+        monkeypatch.setattr(err_mod, "log_source_failure", lambda **kw: logged.append(kw))
+        sched = ts_mod.TaskScheduler.__new__(ts_mod.TaskScheduler)
+        await sched._run_weekly_report()
+
+        assert logged and logged[0]["module"] == "scheduler.weekly_report"
+        assert "RuntimeError" in logged[0]["message"]
+        assert wst.read_status() is None
 
     def test_reload_jobs_spares_weekly_report(self):
         """调度表的任何 CRUD 不得误删周报任务"""

@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import re
-import time
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -133,7 +132,13 @@ def read_status() -> Optional[dict]:
 
 
 def list_reports() -> list[dict]:
-    """Stored reports, newest week first: [{week_end, size, mtime}]"""
+    """Stored reports, newest week first: [{week_end, size, mtime}]
+
+    mtime 走 format_beijing：python:3.9-slim 镜像无 tzdata，进程本地时区
+    实际是 UTC，`time.localtime` 会把 22:25 的报告显示成 14:25（NAS 实测）。
+    """
+    from backend.utils.timezone import format_beijing
+
     base = _base_dir()
     try:
         names = os.listdir(base)
@@ -152,6 +157,6 @@ def list_reports() -> list[dict]:
         except OSError:
             continue
         out.append({"week_end": week_end, "size": st.st_size,
-                    "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))})
+                    "mtime": format_beijing(st.st_mtime)})
     out.sort(key=lambda r: r["week_end"], reverse=True)
     return out

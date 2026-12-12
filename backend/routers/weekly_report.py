@@ -15,7 +15,6 @@ generating costs real upstream requests, browsing costs none.
 """
 
 import logging
-from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -85,19 +84,18 @@ async def run_weekly_report_now(db: AsyncSession = Depends(get_db)):
     """
     from backend.services import weekly_store as ws
     from backend.services.weekly_report_service import (
-        get_weekly_config, run_weekly_job,
+        filed_week_end, get_weekly_config, run_weekly_job,
     )
 
     cfg = await get_weekly_config(db)
     # `end` is the week's Sunday so that running mid-week still files the
     # report under the week it describes; collection truncates at today.
-    today = date.today()
-    end = today.fromordinal(today.toordinal() + (6 - today.weekday()))
+    # The scheduled job files through the same function.
     result = await run_weekly_job(
         db,
         with_policy=cfg["policy"], with_narrate=cfg["narrate"],
         with_calendar=cfg["calendar"], do_save=cfg["save"],
-        end=end,
+        end=filed_week_end(),
     )
     status = ws.save_run(result)
     return ApiResponse(data={

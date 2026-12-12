@@ -636,36 +636,52 @@ class TaskScheduler:
         logger.info(f"已注册周度复盘任务（每周六 {cfg['time']} Asia/Shanghai）")
 
     async def _run_weekly_report(self) -> None:
-        """执行周度复盘并留存结果（独立 DB 会话）"""
+        """执行周度复盘并留存结果（独立 DB 会话）
+
+        整个函数体包在 try 里：未捕获异常只会被 APScheduler 打进容器日志，
+        不进 error_logs——首次定时运行（2026-12-12）就这样静默失败，报告已
+        渲染完却在落盘那行抛 TypeError，页面仍显示上一期、告警铃不响。
+        """
         from backend.database import async_session_factory
         from backend.services import weekly_store as ws
         from backend.services.weekly_report_service import (
-            get_weekly_config, run_weekly_job,
+            filed_week_end, get_weekly_config, run_weekly_job,
         )
 
-        async with async_session_factory() as session:
-            cfg = await get_weekly_config(session)
-            result = await run_weekly_job(
-                session,
-                with_policy=cfg["policy"], with_narrate=cfg["narrate"],
-                with_calendar=cfg["calendar"], do_save=cfg["save"],
+        try:
+            async with async_session_factory() as session:
+                cfg = await get_weekly_config(session)
+                result = await run_weekly_job(
+                    session,
+                    with_policy=cfg["policy"], with_narrate=cfg["narrate"],
+                    with_calendar=cfg["calendar"], do_save=cfg["save"],
+                    # 与「立即生成」同一个归档键，同一周不会存成两份
+                    end=filed_week_end(),
+                )
+                ws.save_run(result)
+            for err in result.get("errors") or []:
+                logger.warning(f"周度复盘步骤失败: {err}")
+            if result.get("errors"):
+                from backend.services.error_log_service import log_source_failure
+                log_source_failure(
+                    module="scheduler.weekly_report",
+                    message="周度复盘部分步骤失败",
+                    category="data_quality", severity="warning",
+                    detail="; ".join(result["errors"])[:400],
+                )
+            logger.info(
+                "周度复盘任务退出: week_end=%s pool=%s errors=%s",
+                result.get("week_end"), result.get("pool_count"),
+                len(result.get("errors") or []),
             )
-            await ws.save_run(session, result)
-        for err in result.get("errors") or []:
-            logger.warning(f"周度复盘步骤失败: {err}")
-        if result.get("errors"):
+        except Exception as e:  # noqa: BLE001 - 定时任务入口不能把异常抛给 APScheduler
+            logger.error(f"周度复盘任务异常: {e}", exc_info=True)
             from backend.services.error_log_service import log_source_failure
             log_source_failure(
                 module="scheduler.weekly_report",
-                message="周度复盘部分步骤失败",
-                category="data_quality", severity="warning",
-                detail="; ".join(result["errors"])[:400],
+                message=f"周度复盘任务失败: {type(e).__name__}: {e}",
+                category="other",
             )
-        logger.info(
-            "周度复盘任务退出: week_end=%s pool=%s errors=%s",
-            result.get("week_end"), result.get("pool_count"),
-            len(result.get("errors") or []),
-        )
 
     async def register_holiday_sync_now(self) -> None:
         """供配置保存后立即重载调休同步任务
