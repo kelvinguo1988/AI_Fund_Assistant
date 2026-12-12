@@ -60,6 +60,23 @@ class TestStore:
         assert await wrs.load_weekly_history(db_session) == []
         assert await wrs.save_weekly_facts(db_session, {}) == {"weeks": 0, "saved_week": None}
 
+    @pytest.mark.asyncio
+    async def test_same_week_filed_once_whatever_date_is_passed(self, db_session):
+        """回归：三个入口传进来的 end 不同（生成当天 / 本周周日 / 调用方指定日期），
+        历史里同一周只能有一条——归档键归到所在周的周日"""
+        await wrs.save_weekly_facts(db_session, _facts("2026-12-12", 20.0, 1.0, 100))   # 周六
+        r = await wrs.save_weekly_facts(db_session, _facts("2026-12-09", 18.0, -1.0, 200))  # 同周周三
+        assert r == {"weeks": 1, "saved_week": "2026-12-13"}
+        hist = await wrs.load_weekly_history(db_session)
+        assert [h["week_end"] for h in hist] == ["2026-12-13"]
+        assert hist[0]["valuation"]["pb_pct_all"] == 18.0            # 后存的覆盖
+
+    @pytest.mark.asyncio
+    async def test_unparseable_week_is_not_stored(self, db_session):
+        assert await wrs.save_weekly_facts(
+            db_session, _facts("not-a-date", 20.0, 1.0, 100)) == {"weeks": 0, "saved_week": None}
+        assert await wrs.load_weekly_history(db_session) == []
+
 
 class TestSimilarWeek:
     def _hist(self):

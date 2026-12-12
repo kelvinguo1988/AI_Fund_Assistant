@@ -590,12 +590,16 @@ async def weekly_report(
     from backend.services.weekly_report_render import render_html
     from backend.utils.timezone import now_beijing
 
-    end: Optional[_date] = None
     if week_end:
         try:
             end = _date.fromisoformat(week_end)
         except ValueError:
             raise HTTPException(status_code=400, detail="week_end 需为 YYYY-MM-DD")
+    else:
+        # 本周 = 本周周日，与定时任务、「立即生成」同一个归档键。留 None 的话
+        # save=true 会按"今天"写历史（哪天调用存哪天），calendar=true 直接
+        # 在 end + timedelta 上 TypeError
+        end = wrs.filed_week_end()
     try:
         facts = await wrs.collect_facts(db, end=end, force=force, with_policy=policy)
     except Exception as e:

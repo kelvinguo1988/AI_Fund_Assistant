@@ -314,6 +314,37 @@ async def test_weekly_report_save_and_similar(db_session, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_default_week_is_sunday_and_calendar_works_without_week_end(db_session, monkeypatch):
+    """回归：不传 week_end 时 end 是本周周日（与定时任务、「立即生成」同键），
+    且 calendar=true 不能因为 end 为 None 在 `end + timedelta` 上 TypeError"""
+    from datetime import date as _date
+
+    from backend.routers.analysis import weekly_report
+
+    seen = {}
+
+    def _f(week_end):
+        return {"week_end": week_end, "week_range": [], "indices": [], "valuation": {},
+                "fund_flow": {}, "sentiment": {}, "pool": {}, "sectors": {}}
+
+    async def _fake(db, end=None, force=False, with_policy=False):
+        seen["end"] = end
+        # 与真实 collect_facts 一致：end 为 None 也能跑，保证用例走到日历那步
+        return _f((end or _date.today()).isoformat())
+
+    async def _no_release(*a, **k):
+        return []
+
+    monkeypatch.setattr("backend.services.weekly_report_service.collect_facts", _fake)
+    monkeypatch.setattr("backend.services.weekly_calendar.release_events", _no_release)
+    resp = await weekly_report(fmt="json", week_end=None, force=False, policy=False,
+                               narrate=False, calendar=True, save=True, db=db_session)
+    assert seen["end"].weekday() == 6
+    assert resp.data["calendar"] is not None
+    assert resp.data["saved"]["saved_week"] == seen["end"].isoformat()
+
+
+@pytest.mark.asyncio
 async def test_week_end_is_pure_date_with_policy(db_session, monkeypatch):
     """回归：开启政策采集时缓存键带 "|p" 后缀，
     week_end 不能被污染成 "2026-11-29|p"（否则历史落库同一周存两条）"""

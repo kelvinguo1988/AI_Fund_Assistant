@@ -781,16 +781,23 @@ async def save_weekly_facts(db, facts: dict) -> dict:
     week_end = facts.get("week_end")
     if not week_end:
         return {"weeks": 0, "saved_week": None}
+    # 归档键一律归到所在周的周日：传进来的 end 可能是生成当天，甚至是调用方
+    # 随手指定的日期，不归一的话同一周会在历史里存成多条（NAS 实测：
+    # 12-05≡12-06、12-12≡12-13 各存了两份）
+    try:
+        key = filed_week_end(date.fromisoformat(str(week_end))).isoformat()
+    except ValueError:
+        return {"weeks": 0, "saved_week": None}
     history, _ = await get_cached_json(db, WEEKLY_FACTS_KEY)
     if not isinstance(history, dict):
         history = {}
-    history[week_end] = slim_facts_for_storage(facts)
+    history[key] = {**slim_facts_for_storage(facts), "week_end": key}
     # 超上上限时丢最旧的几周（键是 ISO 日期，字典序即时间序）
     if len(history) > WEEKLY_FACTS_MAX_WEEKS:
         for k in sorted(history)[: len(history) - WEEKLY_FACTS_MAX_WEEKS]:
             history.pop(k, None)
     await set_cached_json(db, WEEKLY_FACTS_KEY, history)
-    return {"weeks": len(history), "saved_week": week_end}
+    return {"weeks": len(history), "saved_week": key}
 
 
 async def load_weekly_history(db, limit: int = 12) -> list[dict]:
