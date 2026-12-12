@@ -15,7 +15,7 @@ FACTS = {
     "indices": [{"name": "上证综指", "weekly_pct": 2.06},
                 {"name": "创业板指", "weekly_pct": 10.48}],
     "sentiment": {"limit_up_count": 417},
-    "fund_flow": {"weekly_total": 827.04},
+    "sectors": {"net_total": 827.04},
     "valuation": {"pb_pct_all": 16.5},
 }
 
@@ -65,7 +65,43 @@ class TestAnnotate:
 
     def test_escapes_llm_output(self):
         """LLM 输出不可信：渲染层必须转义"""
-        from backend.services.weekly_report_render import render_narrative
-        html = render_narrative({"text": "<script>x</script>", "audit": None,
-                                 "model": "m", "error": ""})
+        from backend.services.weekly_report_render import render_summary
+        html = render_summary({}, {"text": "<script>x</script>", "audit": None,
+                                   "model": "m", "error": ""})
         assert "<script>" not in html and "&lt;script&gt;" in html
+        assert "AI 综述" in html
+
+
+class TestCompactFacts:
+    def test_new_blocks_in_daily_details_out(self):
+        """给 LLM 的 facts：新块（美股 / 成交额 / 利率汇率 / 整体统计）要带上，
+        逐日明细与全量行不带（控 token）"""
+        import json
+
+        facts = {
+            "week_range": ["2026-12-07", "2026-12-13"],
+            "indices": [{"name": "上证综指", "weekly_pct": 0.29, "last_close": 3606.49,
+                       "prev_date": "2026-12-04", "daily": [{"date": "2026-12-07", "pct": 0.1}]}],
+            "us_indices": [{"name": "纳斯达克", "weekly_pct": -0.5, "daily": []}],
+            "turnover": {"days": [{"date": "2026-12-07"}], "week_total_yi": 77000.0,
+                       "avg_yi": 15400.0, "prev_avg_yi": 18000.0, "wow_pct": -14.44},
+            "macro": {"cn10y": {"value": 1.85, "chg": -5.0}, "us10y": None, "usdcny": None},
+            "sectors": {"top": [{"name": "元件", "pct": 13.82, "net_flow": 30.0}],
+                     "bottom": [{"name": "银行", "pct": -1.2}],
+                     "count": 90, "up_count": 60, "down_count": 30, "net_total": -651.19},
+            "sentiment": {"limit_up_count": 76},
+            "valuation": {"pb_pct_all": 16.5},
+            "pool": {"top": [{"code": "1", "name": "a", "weekly_pct": 9.0, "excess": 9.4}],
+                   "bottom": [], "count": 2,
+                   "stats": {"n": 2, "avg": 9.08, "excess": 9.48},
+                   "rows": [{"name": "a"}, {"name": "b"}]},
+            "sector_map": [],
+        }
+        slim = json.loads(wn._compact_facts(facts))
+        assert slim["indices"][0] == {"name": "上证综指", "weekly_pct": 0.29, "last_close": 3606.49}
+        assert slim["us_indices"] == [{"name": "纳斯达克", "weekly_pct": -0.5}]
+        assert slim["turnover"] == {"week_total_yi": 77000.0, "avg_yi": 15400.0, "wow_pct": -14.44}
+        assert slim["macro"]["cn10y"] == {"value": 1.85, "chg": -5.0}
+        assert slim["sectors"]["net_total"] == -651.19 and slim["sectors"]["down_count"] == 30
+        assert slim["pool"]["stats"]["avg"] == 9.08 and "rows" not in slim["pool"]
+        assert "policy" not in slim                     # 未开启政策采集时不塞空块

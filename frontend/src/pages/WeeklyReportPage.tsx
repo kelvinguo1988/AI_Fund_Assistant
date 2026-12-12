@@ -180,7 +180,7 @@ const WeeklyReportPage: React.FC = () => {
         <Box>
           <Typography variant="h5" sx={{ fontWeight: 700 }}>周度复盘</Typography>
           <Typography variant="body2" color="text.secondary">
-            指数 / 板块 / 资金流 / 情绪 / 估值 + 我的基金池周榜与赛道映射。只陈述事实，不预测、不推荐方向。
+            我的基金池本周表现 + 指数、成交、海外与利率 + 行业资金 + 下周事件日历。只陈述事实，不预测、不推荐方向。
           </Typography>
         </Box>
         <Stack direction="row" spacing={1}>

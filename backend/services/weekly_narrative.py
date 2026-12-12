@@ -178,9 +178,6 @@ def _compact_facts(facts: dict) -> str:
     """facts 瘦身：去掉 LLM 用不上的大块（全量日线/长榜），控制 token"""
     import json
 
-    def top(rows, n=5):
-        return (rows or [])[:n]
-
     slim = {
         "week_range": facts.get("week_range"),
         "indices": [
@@ -188,21 +185,35 @@ def _compact_facts(facts: dict) -> str:
              "last_close": i.get("last_close")}
             for i in facts.get("indices") or []
         ],
-        "sectors": {"top": top(facts.get("sectors", {}).get("top")),
-                    "bottom": top(facts.get("sectors", {}).get("bottom")),
-                    "count": facts.get("sectors", {}).get("count")},
-        "em_sectors": {"top": top(facts.get("em_sectors", {}).get("top")),
-                       "count": facts.get("em_sectors", {}).get("count")},
-        "fund_flow": {
-            "weekly_total": facts.get("fund_flow", {}).get("weekly_total"),
-            "weekly_by_tier": facts.get("fund_flow", {}).get("weekly_by_tier"),
-            "unit": facts.get("fund_flow", {}).get("unit"),
+        "us_indices": [
+            {"name": i.get("name"), "weekly_pct": i.get("weekly_pct")}
+            for i in facts.get("us_indices") or []
+        ],
+        "turnover": {
+            k: (facts.get("turnover") or {}).get(k)
+            for k in ("week_total_yi", "avg_yi", "wow_pct")},
+        "macro": facts.get("macro"),
+        "sectors": {
+            "top": [dict(name=r.get("name"), pct=r.get("pct"),
+                         net_flow=r.get("net_flow"))
+                    for r in (facts.get("sectors", {}).get("top") or [])[:5]],
+            "bottom": [dict(name=r.get("name"), pct=r.get("pct"))
+                       for r in (facts.get("sectors", {}).get("bottom") or [])[:5]],
+            "count": facts.get("sectors", {}).get("count"),
+            "up_count": facts.get("sectors", {}).get("up_count"),
+            "down_count": facts.get("sectors", {}).get("down_count"),
+            "net_total": facts.get("sectors", {}).get("net_total"),
         },
         "sentiment": facts.get("sentiment"),
         "valuation": facts.get("valuation"),
-        "pool": {"top": top(facts.get("pool", {}).get("top")),
-                 "bottom": top(facts.get("pool", {}).get("bottom")),
-                 "count": facts.get("pool", {}).get("count")},
+        "pool": {
+            "top": [{k: r.get(k) for k in ("name", "weekly_pct", "excess")}
+                    for r in (facts.get("pool", {}).get("top") or [])[:5]],
+            "bottom": [{k: r.get(k) for k in ("name", "weekly_pct", "excess")}
+                       for r in (facts.get("pool", {}).get("bottom") or [])[:5]],
+            "count": facts.get("pool", {}).get("count"),
+            "stats": facts.get("pool", {}).get("stats"),
+        },
         "sector_map": (facts.get("sector_map") or [])[:6],
     }
     if facts.get("policy"):

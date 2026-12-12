@@ -1,0 +1,205 @@
+"""周度复盘 — 自动摘要（LLM 不可用时的保底）
+
+叙事层的 LLM 线上并不总是可用（2026-12-05、12-12 两期都因模型凭证失效
+而失败，报告里只剩一句"未生成"）。这里用 facts 里的数字直接拼 4~7 句
+事实摘要：不解释、不预测，每个数字都能在本页各块里对上，所以不需要
+数字回查。哪块数据缺失就跳过那句，不写"数据不可用"之类的占位话。
+"""
+
+from typing import Optional
+
+_BENCH = "沪深300"
+
+
+def _pct(v: Optional[float]) -> str:
+    return f"{v:+.2f}%"
+
+
+def _bp(v: Optional[float]) -> str:
+    return f"{v:+.1f}bp"
+
+
+def _yi(v: Optional[float]) -> str:
+    """亿元 → 展示串：过万溢出成「万亿」"""
+    if v is None:
+        return "—"
+    if abs(v) >= 10000:
+        return f"{v / 10000:.2f} 万亿"
+    return f"{v:,.2f} 亿"
+
+
+def _by_name(rows: list[dict], key: str = "name") -> dict:
+    return {r.get(key): r for r in rows or []}
+
+
+def _market(facts: dict) -> Optional[str]:
+    idx = _by_name(facts.get("indices") or [])
+    names = [n for n in ("上证综指", "沪深300", "创业板指", "科创50")
+             if (idx.get(n) or {}).get("weekly_pct") is not None]
+    if not names:
+        return None
+    parts = [f"{n} {_pct(idx[n]['weekly_pct'])}" for n in names]
+    small = (idx.get("中证1000") or {}).get("weekly_pct")
+    bench = (idx.get(_BENCH) or {}).get("weekly_pct")
+    if small is not None:
+        # 只给方向、不写差值：差值是摘要自己算的，页面上没有这个数可对
+        tail = ""
+        if bench is not None:
+            if small > bench:
+                tail = f"，中小盘跑赢{_BENCH}"
+            elif small < bench:
+                tail = f"，中小盘跑输{_BENCH}"
+            else:
+                tail = "，中小盘与大盘持平"
+        parts.append(f"中证1000 {_pct(small)}{tail}")
+    return "市场：" + "、".join(parts) + "。"
+
+
+def _turnover(facts: dict) -> Optional[str]:
+    t = facts.get("turnover") or {}
+    avg, wow = t.get("avg_yi"), t.get("wow_pct")
+    if avg is None:
+        return None
+    s = f"成交：本周日均 {_yi(avg)}"
+    if wow is not None:
+        s += f"，较上周{'放量' if wow > 0 else '缩量'} {abs(wow):.1f}%"
+    return s + "。"
+
+
+def _sectors(facts: dict) -> Optional[str]:
+    sec = facts.get("sectors") or {}
+    top, bottom = sec.get("top") or [], sec.get("bottom") or []
+    if not top and not bottom:
+        return None
+    parts = []
+    if sec.get("up_count") is not None and sec.get("down_count") is not None:
+        parts.append(f"{sec['up_count']} 涨 {sec['down_count']} 跌")
+    if top:
+        parts.append(f"{top[0]['name']} {_pct(top[0].get('pct'))} 领涨")
+    if bottom:
+        parts.append(f"{bottom[0]['name']} {_pct(bottom[0].get('pct'))} 领跌")
+    flow = []
+    if sec.get("net_total") is not None:
+        flow.append(f"全部行业合计净{'流入' if sec['net_total'] >= 0 else '流出'} "
+                    f"{abs(sec['net_total']):,.2f} 亿")
+    if sec.get("flow_in_count") is not None:
+        flow.append(f"净流入 {sec['flow_in_count']} 个、净流出 {sec['flow_out_count']} 个")
+    if sec.get("flow_top"):
+        ft = sec["flow_top"][0]
+        flow.append(f"{ft['name']}净流入最多（{ft['net_flow']:+,.2f} 亿）")
+    if sec.get("flow_bottom"):
+        fb = sec["flow_bottom"][0]
+        flow.append(f"{fb['name']}净流出最多（{fb['net_flow']:+,.2f} 亿）")
+    s = "行业：" + "；".join(parts) + "。"
+    if flow:
+        s += "主力资金（近 5 个交易日，同花顺口径）：" + "，".join(flow) + "。"
+    return s
+
+
+def _overseas(facts: dict) -> Optional[str]:
+    parts = []
+    us = _by_name(facts.get("us_indices") or [])
+    for n in ("纳斯达克", "标普500"):
+        if (us.get(n) or {}).get("weekly_pct") is not None:
+            parts.append(f"{n} {_pct(us[n]['weekly_pct'])}")
+    macro = facts.get("macro") or {}
+    fx = macro.get("usdcny") or {}
+    if fx.get("value") is not None:
+        s = f"美元兑人民币 {fx['value']:.4f}"
+        if fx.get("chg") is not None:
+            s += f"（本周 {_pct(fx['chg'])}）"
+        parts.append(s)
+    for key, label in (("cn10y", "中国 10 年期国债"), ("us10y", "美国 10 年期国债")):
+        m = macro.get(key) or {}
+        if m.get("value") is not None:
+            s = f"{label} {m['value']:.2f}%"
+            if m.get("chg") is not None:
+                s += f"（{_bp(m['chg'])}）"
+            parts.append(s)
+    return "海外与利率：" + "，".join(parts) + "。" if parts else None
+
+
+def _pool(facts: dict) -> Optional[str]:
+    pool = facts.get("pool") or {}
+    st = pool.get("stats") or {}
+    if not st.get("n"):
+        return None
+    word = "跑赢" if (st.get("excess") or 0) > 0 else "跑输"
+    excess = st.get("excess")
+    parts = [f"{st['n']} 只可比基金 {st['up']} 涨 {st['down']} 跌",
+             f"等权平均 {_pct(st['avg'])}",
+             f"中位数 {_pct(st['median'])}"]
+    if excess is not None and excess != 0:
+        parts.append(f"{word}{_BENCH} {abs(excess):.2f} 个百分点")
+    top, bottom = pool.get("top") or [], pool.get("bottom") or []
+    if top:
+        parts.append(f"{top[0]['name']} {_pct(top[0].get('weekly_pct'))} 领涨")
+    if bottom:
+        parts.append(f"{bottom[0]['name']} {_pct(bottom[0].get('weekly_pct'))} 落后")
+    return "基金池：" + "，".join(parts) + "。"
+
+
+def _tracks(facts: dict) -> Optional[str]:
+    strong, weak = [], []
+    for r in facts.get("sector_map") or []:
+        for s in r.get("sectors") or []:
+            name = f"{r['name']}（{s['name']} {_pct(s['sector_pct'])}）"
+            (strong if s["side"] == "强" else weak).append(name)
+    if not strong and not weak:
+        return None
+    parts = []
+    if strong:
+        parts.append("吃到本周强势行业的是 " + "、".join(strong[:3]))
+    if weak:
+        parts.append("暴露在弱势行业的是 " + "、".join(weak[:3]))
+    return "赛道：" + "；".join(parts) + "。"
+
+
+def _sentiment(facts: dict) -> Optional[str]:
+    sent = facts.get("sentiment") or {}
+    val = facts.get("valuation") or {}
+    parts = []
+    if sent.get("limit_up_count") is not None:
+        s = f"涨停 {sent['limit_up_count']} 家"
+        if sent.get("prev_limit_up_avg_pct") is not None:
+            s += f"，昨涨停股今日平均 {_pct(sent['prev_limit_up_avg_pct'])}"
+        parts.append(s)
+    if val.get("pb_pct_all") is not None:
+        s = f"全A PB 全历史分位 {val['pb_pct_all']:.1f}%"
+        if val.get("pb") is not None:
+            s = f"全A PB {val['pb']:.2f}、全历史分位 {val['pb_pct_all']:.1f}%"
+        parts.append(s)
+    return "情绪与估值：" + "；".join(parts) + "。" if parts else None
+
+
+def _next_week(calendar: Optional[dict]) -> Optional[str]:
+    if not calendar:
+        return None
+    evs = [e for e in calendar.get("events") or [] if e.get("impact") in ("high", "mh")]
+    parts = [f"{e['date'][5:]} {e['title']}" for e in evs[:4]]
+    rel = calendar.get("release") or {}
+    if rel.get("total_value") is not None:
+        parts.append(f"解禁 {rel['total_count']} 家、约 {rel['total_value']:,.2f} 亿元")
+    return "下周：" + "；".join(parts) + "。" if parts else None
+
+
+def build_summary(facts: dict, calendar: Optional[dict] = None) -> list[str]:
+    """facts → 摘要句列表（纯函数）。缺数据的句子整句不出现"""
+    out = []
+    if s := _market(facts):
+        out.append(s)
+    if s := _turnover(facts):
+        out.append(s)
+    if s := _sectors(facts):
+        out.append(s)
+    if s := _overseas(facts):
+        out.append(s)
+    if s := _pool(facts):
+        out.append(s)
+    if s := _tracks(facts):
+        out.append(s)
+    if s := _sentiment(facts):
+        out.append(s)
+    if s := _next_week(calendar):
+        out.append(s)
+    return out

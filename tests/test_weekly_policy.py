@@ -32,6 +32,42 @@ class TestPolicyFilter:
         assert out[0]["date"] == "2026-11-25"
         assert sum(1 for x in out if x["title"] == self.TITLES[0]["title"]) == 1
 
+    def test_each_item_carries_a_kind(self):
+        out = wrs.filter_policy_titles(self.TITLES)
+        assert {x["kind"] for x in out} == {"宏观/市场"}
+
+    def test_industry_news_tagged_with_its_industry(self):
+        out = wrs.filter_policy_titles([
+            dict(date="2026-12-08", title="国产半导体设备获新突破"),
+            dict(date="2026-12-09", title="多地出台人形机器人产业扶持方案"),
+        ])
+        assert [(x["title"], x["kind"]) for x in out] == [
+            ("国产半导体设备获新突破", "产业:半导体"),
+            ("多地出台人形机器人产业扶持方案", "产业:机器人"),
+        ]
+
+    def test_derivative_and_ceremonial_stories_dropped(self):
+        """2026-12-06 那期把"最美医生代表见面会"当成了政策信号；同一事件的
+        学习心得 / 反响报道也不收（事件本身那一条已经收了）"""
+        out = wrs.filter_policy_titles([
+            dict(date="2026-12-08", title="李强主持召开国务院常务会议 部署促消费工作"),
+            dict(date="2026-12-08", title="中央经济工作会议精神在各地引发热烈反响"),
+            dict(date="2026-12-09", title="国务院新闻办举行最美医生代表见面会"),
+            dict(date="2026-12-09", title="多部门联合召开新闻发布会 答记者问"),
+        ])
+        assert [(x["title"], x["kind"]) for x in out] == [
+            ("李强主持召开国务院常务会议 部署促消费工作", "宏观/市场"),
+        ]
+
+    def test_bare_ministry_words_no_longer_match(self):
+        """裸的"国务院""金融"谁都会命中（见面会、发布会全中）——只认具体事件"""
+        out = wrs.filter_policy_titles([
+            dict(date="2026-12-08", title="国务院新闻办举行新闻发布会"),
+            dict(date="2026-12-08", title="金融知识普及活动走进社区"),
+            dict(date="2026-12-09", title="证监会就程序化交易管理规定公开征求意见"),
+        ])
+        assert [x["title"] for x in out] == ["证监会就程序化交易管理规定公开征求意见"]
+
 
 class TestNarrate:
     @pytest.mark.asyncio

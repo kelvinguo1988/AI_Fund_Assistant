@@ -568,18 +568,18 @@ async def weekly_report(
     force: bool = Query(False, description="突破 1h 缓存重新采集（约 10+ 请求，慎用）"),
     policy: bool = Query(False, description="采集新闻联播政策信号（本周每天 1 请求）"),
     narrate: bool = Query(False, description="生成 AI 综述（调用 LLM，带数字回查）"),
-    calendar: bool = Query(False, description="下周事件日历（规律推算+会议日历表+解禁，解禁 1 请求）"),
+    calendar: bool = Query(False, description="下周事件日历（官方日程 / 规律推算 / 休市 + 解禁；解禁与交易日历各 1 请求）"),
     save: bool = Query(False, description="本周精简事实并入历史（每周一条，用于相似分位周对照）"),
     db: AsyncSession = Depends(get_db),
 ):
-    """基金池周度复盘 — 事实层（指数/板块/资金流/情绪/估值 + 池内周榜 + 赛道映射）
+    """基金池周度复盘 — 事实层（基金池表现 + 指数 / 成交 / 海外与利率 + 行业与资金 + 情绪估值 + 赛道映射）
 
     默认纯数据无 LLM：每个数字带来源口径，不预测不荐方向。
     两个可选增强（默认关闭，防封 + 零 LLM 成本）：
     - policy=true：新闻联播政策信号（本周每天 1 请求）
     - narrate=true：AI 综述（调用系统设置的 LLM，输出做数字回查并标注未核实数字）
-    - calendar=true：下周事件日历（非农按规律推算 / FOMC 按官方会议日历表 / 解禁取数据源；
-      每个事件标注来源，无稳定来源的事件不收录）
+    - calendar=true：下周事件日历（官方日程表 + 规律推算 + A 股 / 美股休市 + 解禁；
+      每个事件标注来源，日程表查不到的不收录）
     默认 html 返回可视化页面；fmt=json 返回结构化事实。
     """
     from datetime import date as _date
@@ -617,7 +617,11 @@ async def weekly_report(
         from datetime import timedelta as _td
 
         rel = await release_events(end + _td(days=1), end + _td(days=7))
-        cal = build_calendar(end, release=rel)
+        cal = build_calendar(
+            end, release=rel,
+            trade_dates=await wrs._recent_trade_dates(end + _td(days=30)),
+            overseas_funds=(facts.get("pool") or {}).get("overseas") or [],
+        )
     saved = None
     if save:
         try:

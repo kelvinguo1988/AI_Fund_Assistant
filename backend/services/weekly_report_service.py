@@ -1,18 +1,20 @@
 """周度复盘 — 事实层（2026-11-29）
 
-定位：把"周报"做成**与自选基金池相关联**的周度复盘 + 下周作战板，
+定位：把"周报"做成**与自选基金池相关联**的周度复盘，
 而不是泛泛的市场资讯。与外部周报样例相比的三处差异：
 
 1. **事实层 / 叙事层严格分离**：本模块只产出确定性事实 `facts`
    （每个数字带来源与日期），可单测、可回查；LLM 叙事在 P1 层，
    且输出后做数字回查——LLM 写的数字必须出现在 facts 里。
-2. **落到基金池**：指数/板块/ETF 之外，核心是「池内基金本周表现榜」
-   与「赛道-基金映射」（本周强赛道我池里谁吃到了、谁踏空）。
+2. **落到基金池**：指数/板块之外，核心是「池内基金本周表现」（全部持仓 +
+   整体涨跌家数 / 等权平均 / 相对基准）与「赛道-基金映射」（本周强赛道
+   我池里谁吃到了、谁踏空）。
 3. **不荐方向**：外部周报的"下周配置方向"是实质荐股、依据链最弱，
    这里砍掉——只做纯数据映射，不下判断。
 
-上游预算（防封约束）：约 8 个请求/周，全部走 AKShareAdapter._call
-（全局信号量 + 限连类错误不重试），类级缓存 1h。
+上游预算（防封约束）：指数 7 + 美股 3 + 行业 1 + 成交额 ≤10 + 利率汇率 2 +
+涨停 2 + 交易日历 1 + 估值 1 + 池内每基金 1（走 get_fund_data 主备降级链）。
+全部走 AKShareAdapter._call（全局信号量 + 限连类错误不重试），类级缓存 1h。
 """
 
 import logging
@@ -23,17 +25,35 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# 主要指数（stock_zh_index_daily 的 symbol）——收盘点位自算周涨跌
+# 主要指数（stock_zh_index_daily 的 symbol）——收盘点位自算周涨跌。
+# 中证 500 / 1000 用来看"中小盘 vs 大盘"的风格，外部周报只给前 5 个。
 INDEX_LIST: list[tuple[str, str]] = [
     ("上证综指", "sh000001"),
     ("深证成指", "sz399001"),
     ("沪深300", "sh000300"),
+    ("中证500", "sh000905"),
+    ("中证1000", "sh000852"),
     ("创业板指", "sz399006"),
     ("科创50", "sh000688"),
 ]
 
+# 美股三大指数（index_us_stock_sina 的 symbol）
+US_INDEX_LIST: list[tuple[str, str]] = [
+    ("纳斯达克", ".IXIC"),
+    ("标普500", ".INX"),
+    ("道琼斯", ".DJI"),
+]
+
 # 周涨跌榜取前/后 N 名
 RANK_TOP_N = 8
+# 行业主力净流入榜取前/后 N 名
+FLOW_TOP_N = 6
+
+# 名称 / 标签命中即视为有海外或港股暴露（下周日历据此标注"关联持仓"）
+OVERSEAS_HINTS: tuple[str, ...] = (
+    "QDII", "港股", "海外", "美股", "美元", "纳斯达克", "标普", "道琼斯",
+    "恒生", "亚洲", "全球", "互认",
+)
 
 
 # ── 纯函数工具 ───────────────────────────────────────────────────────
@@ -245,89 +265,179 @@ async def fetch_sector_rank() -> dict:
     }
 
 
-async def fetch_sector_snapshot() -> dict:
-    """东财行业板块**当日**快照（单请求拿全 496 个板块）
+async def fetch_us_indices(end: date) -> list[dict]:
+    """美股三大指数周涨跌（index_us_stock_sina，每指数 1 请求）
 
-    为什么不是周涨跌：东财细分板块没有"一次拿全周涨跌"的接口，逐板块拉
-    日线 = 496 请求/周，违反防封约束。所以周度口径用同花顺行业
-    （fetch_sector_rank，1 请求拿全），这里只补"本周最后交易日谁最强"的
-    细粒度切片——两个口径并存、各自标注，不混为一谈。
+    池内有美股 / 海外 QDII，纳指与标普的周表现是它们净值波动的外部背景。
+    周五美股收盘在北京时间周六早上，周六生成时本周数据已完整。
     """
     import akshare as ak
     from backend.data_sources.akshare_adapter import AKShareAdapter
 
-    df = await AKShareAdapter()._call(
-        ak.stock_board_industry_name_em, _max_attempts=1,
-    )
-    if df is None or df.empty or "涨跌幅" not in df.columns:
-        return {"rows": [], "source_note": "东财板块快照不可用"}
-    rows: list[dict] = []
+    adapter = AKShareAdapter()
+    out: list[dict] = []
+    for name, symbol in US_INDEX_LIST:
+        try:
+            df = await adapter._call(ak.index_us_stock_sina, symbol=symbol, _max_attempts=1)
+            out.append({"name": name, "symbol": symbol, **weekly_series(
+                df["date"].astype(str).tolist(), df["close"].astype(float).tolist(), end)})
+        except Exception as e:
+            logger.warning(f"美股指数 {name} 取数失败: {type(e).__name__}: {str(e)[:80]}")
+            out.append({"name": name, "symbol": symbol, "weekly_pct": None, "daily": []})
+    return out
+
+
+def _series_change(df, date_col: str, val_col: str, monday: date, end: date,
+                   transform=lambda v: v, chg: str = "bp") -> Optional[dict]:
+    """日线序列 → 本周最后值 vs 上周最后值（纯函数，可单测）
+
+    transform 把原始值换算成展示单位（如中间价 ÷100）；chg="bp" 时变动按
+    基点计（国债收益率），"pct" 按百分比计（汇率）。缺上周的值时只报现值。
+    """
+    pairs: list[tuple[date, float]] = []
     for _, r in df.iterrows():
-        pct = _to_num(r.get("涨跌幅"))
-        if pct is None:
+        raw_d = str(r.get(date_col, ""))[:10]
+        v = _to_num(r.get(val_col))
+        if v is None:
             continue
-        rows.append({
-            "name": str(r.get("板块名称", "")),
-            "pct": round(pct, 2),
-            "up": _to_num(r.get("上涨家数")),
-            "down": _to_num(r.get("下跌家数")),
-            "leader": str(r.get("领涨股票", "")),
-        })
-    rows.sort(key=lambda x: x["pct"], reverse=True)
+        try:
+            pairs.append((date.fromisoformat(raw_d), transform(v)))
+        except ValueError:
+            continue
+    pairs.sort(key=lambda p: p[0])
+    cur_pts = [p for p in pairs if p[0] <= end]
+    if not cur_pts:
+        return None
+    cur_d, cur_v = cur_pts[-1]
+    out = {"date": cur_d.isoformat(), "value": round(cur_v, 4)}
+    prev_pts = [p for p in pairs if p[0] < monday]
+    if prev_pts:
+        pv = prev_pts[-1][1]
+        out["prev_value"] = round(pv, 4)
+        out["chg"] = (round((cur_v - pv) * 100, 1) if chg == "bp"
+                      else pct_change(pv, cur_v))
+    return out
+
+
+async def fetch_macro(end: date) -> dict:
+    """利率与汇率：中 / 美 10 年期国债收益率、美元兑人民币（共 2 请求）
+
+    国债是格雷厄姆指数的分母、也是成长股估值的锚；汇率直接进 QDII 的
+    人民币净值。两个来源互不影响：任一失败只让对应键为 None。
+    """
+    import akshare as ak
+    from backend.data_sources.akshare_adapter import AKShareAdapter
+
+    monday, _ = week_window(end)
+    lo = (monday - timedelta(days=30)).strftime("%Y%m%d")
+    adapter = AKShareAdapter()
+    out: dict = {"cn10y": None, "us10y": None, "usdcny": None}
+    try:
+        df = await adapter._call(ak.bond_zh_us_rate, start_date=lo, _max_attempts=1)
+        for key, col in (("cn10y", "中国国债收益率10年"), ("us10y", "美国国债收益率10年")):
+            out[key] = _series_change(df, "日期", col, monday, end)
+    except Exception as e:
+        logger.warning(f"国债收益率取数失败: {type(e).__name__}: {str(e)[:80]}")
+    try:
+        df = await adapter._call(
+            ak.currency_boc_sina, symbol="美元", start_date=lo,
+            end_date=end.strftime("%Y%m%d"), _max_attempts=1)
+        # 央行中间价是「每 100 美元的人民币牌价」→ 换算成 1 美元
+        out["usdcny"] = _series_change(df, "日期", "央行中间价", monday, end,
+                                       transform=lambda v: v / 100.0, chg="pct")
+    except Exception as e:
+        logger.warning(f"美元中间价取数失败: {type(e).__name__}: {str(e)[:80]}")
+    return out
+
+
+async def fetch_turnover(end: date, prev_avg: Optional[float] = None) -> dict:
+    """两市成交额：本周逐日、合计、日均，以及相对上周的缩量 / 放量（%）
+
+    口径 = 上证所股票成交金额 + 深交所股票成交金额（交易所官方日报，各
+    1 请求 / 日）。外部周报用"上证综指 + 深证成指"的成交额当两市成交额，
+    但深证成指只有 500 只成分股，会明显低估——这里用交易所全市场口径。
+
+    请求上限：本周 5 个交易日 × 2 = 10。上周的日均优先用调用方传入的
+    prev_avg（来自周度历史，零请求），没有才回补上周的 10 个请求。
+    """
+    import akshare as ak
+    from backend.data_sources.akshare_adapter import AKShareAdapter
+
+    monday, _ = week_window(end)
+    adapter = AKShareAdapter()
+
+    async def _day_total(d_iso: str) -> Optional[float]:
+        compact = d_iso.replace("-", "")
+        try:
+            sse = await adapter._call(ak.stock_sse_deal_daily, date=compact, _max_attempts=1)
+            szse = await adapter._call(ak.stock_szse_summary, date=compact, _max_attempts=1)
+        except Exception as e:
+            logger.warning(f"成交额 {d_iso} 取数失败: {type(e).__name__}")
+            return None
+        if sse is None or sse.empty or szse is None or szse.empty:
+            return None
+        try:
+            # 上交所日报单位是亿元，深交所是元
+            sse_amt = _to_num(sse[sse["单日情况"] == "成交金额"]["股票"].iloc[0])
+            szse_amt = _to_num(szse[szse["证券类别"] == "股票"]["成交金额"].iloc[0])
+        except (IndexError, KeyError):
+            return None
+        if sse_amt is None or szse_amt is None:
+            return None
+        return round(sse_amt + szse_amt / 1e8, 2)
+
+    trade_dates = await _recent_trade_dates(end)
+    lo = monday.isoformat()
+    week_days = [d for d in trade_dates if lo <= d <= end.isoformat()][-5:]
+    days: list[dict] = []
+    for d in week_days:
+        v = await _day_total(d)
+        if v is not None:
+            days.append({"date": d, "total_yi": v})
+    if not days:
+        return {"days": [], "week_total_yi": None, "avg_yi": None,
+                "prev_avg_yi": prev_avg, "wow_pct": None}
+    total = sum(r["total_yi"] for r in days)
+    avg = round(total / len(days), 2)
+    prev = prev_avg
+    if prev is None:
+        prev_vals: list[float] = []
+        for d in [x for x in trade_dates if x < lo][-5:]:
+            v = await _day_total(d)
+            if v is not None:
+                prev_vals.append(v)
+        prev = round(sum(prev_vals) / len(prev_vals), 2) if prev_vals else None
     return {
-        "rows": rows,
-        "source_note": "东财行业板块当日涨跌（快照日，非周度口径）",
+        "days": days,
+        "week_total_yi": round(total, 2),
+        "avg_yi": avg,
+        "prev_avg_yi": prev,
+        "wow_pct": pct_change(prev, avg),
     }
 
 
-async def fetch_market_fund_flow(end: date) -> dict:
-    """大盘资金流四档（stock_market_fund_flow，120 日历史，单请求）
+def sector_summary(rows: list[dict], n: int = FLOW_TOP_N) -> dict:
+    """全部行业行 → 涨跌家数与主力净流入排行（纯函数，可单测）
 
-    比外部周报引用的"主力净流入"更完整：超大单/大单/中单/小单分档，
-    能分辨"机构在买、散户在卖"这类结构信息。
+    净额单位：亿元（同花顺「净额」列原样）。net_total 是全部行业合计，即
+    同花顺口径的全市场主力净流入——与东财 / 新闻稿口径数值不同，不可直接比。
     """
-    import akshare as ak
-    from backend.data_sources.akshare_adapter import AKShareAdapter
+    pcts = [r["pct"] for r in rows if r.get("pct") is not None]
+    flows = sorted((r for r in rows if r.get("net_flow") is not None),
+                   key=lambda r: r["net_flow"], reverse=True)
 
-    df = await AKShareAdapter()._call(ak.stock_market_fund_flow, _max_attempts=1)
-    if df is None or df.empty:
-        return {"days": [], "weekly_total": None}
-    cols = ["主力净流入-净额", "超大单净流入-净额", "大单净流入-净额",
-            "中单净流入-净额", "小单净流入-净额"]
-    monday, _ = week_window(end)
-    lo, hi = monday.isoformat(), end.isoformat()
-    days: list[dict] = []
-    for _, r in df.iterrows():
-        d = str(r.get("日期", ""))[:10]
-        if d < lo or d > hi:   # 与周窗口同口径：截至 end 截断
-            continue
-        row = {"date": d}
-        for c in cols:
-            if c in df.columns:
-                v = _to_num(r.get(c))
-                row[c.split("-")[0]] = round(v / 1e8, 2) if v is not None else None
-        days.append(row)
-    total = sum(r["主力净流入"] for r in days if r.get("主力净流入") is not None)
-    # 分档累计（四档同屏才有信息量：超大单 vs 小单的方向分歧 = 机构/散户行为分化）
-    def _sum(col: str) -> Optional[float]:
-        vals = [r.get(col) for r in days if r.get(col) is not None]
-        return round(sum(vals), 2) if vals else None
+    def _slim(src: list[dict]) -> list[dict]:
+        return [{"name": r["name"], "net_flow": round(r["net_flow"], 2)} for r in src]
 
     return {
-        "days": days,
-        "weekly_total": round(total, 2) if days else None,
-        "weekly_by_tier": {
-            "超大单净流入": _sum("超大单净流入"),
-            "大单净流入": _sum("大单净流入"),
-            "中单净流入": _sum("中单净流入"),
-            "小单净流入": _sum("小单净流入"),
-        },
-        # 口径必须标注：东财口径与新闻稿常引的"沪深两市"口径数值不同
-        # （2026-11-27 实测：东财 1076.7 亿 vs 某周报引自新闻稿 651.19 亿），
-        # 两者不是谁对谁错，是统计范围不同——同屏比较时必须说明。
-        "source_note": "东方财富大盘资金流口径（元→亿，主力=超大单+大单）；"
-                       "与新闻稿常见「沪深两市」口径数值不同，不可直接对比",
-        "unit": "亿元",
+        "up_count": sum(1 for p in pcts if p > 0),
+        "down_count": sum(1 for p in pcts if p < 0),
+        "flow_top": _slim(flows[:n]),
+        "flow_bottom": _slim(list(reversed(flows[-n:])) if len(flows) > n else []),
+        "flow_in_count": sum(1 for r in flows if r["net_flow"] > 0),
+        "flow_out_count": sum(1 for r in flows if r["net_flow"] < 0),
+        "net_total": round(sum(r["net_flow"] for r in flows), 2) if flows else None,
+        "flow_count": len(flows),
     }
 
 
@@ -479,6 +589,65 @@ async def fetch_pool_weekly(db, end: date) -> list[dict]:
     return out
 
 
+def pool_stats(rows: list[dict], bench_pct: Optional[float] = None) -> dict:
+    """池内周度整体表现（纯函数，可单测）
+
+    等权平均 = 各基金周涨跌的简单平均（不看仓位）；excess = 等权平均 −
+    基准周涨跌（百分点）。算不出周涨跌的基金不进任何统计，只计入 unavailable
+    ——报告此前只列前后 8 名，回答不了"池子整体跑没跑赢基准"。
+    """
+    import statistics
+
+    pcts = [r["weekly_pct"] for r in rows if r.get("weekly_pct") is not None]
+    n = len(pcts)
+    out = {
+        "total": len(rows), "n": n, "unavailable": len(rows) - n,
+        "up": sum(1 for p in pcts if p > 0),
+        "down": sum(1 for p in pcts if p < 0),
+        "flat": sum(1 for p in pcts if p == 0),
+        "avg": round(sum(pcts) / n, 2) if n else None,
+        "median": round(statistics.median(pcts), 2) if n else None,
+        "bench": bench_pct,
+        "excess": None,
+    }
+    if n and bench_pct is not None:
+        out["excess"] = round(out["avg"] - bench_pct, 2)
+    return out
+
+
+async def fetch_pool_signals(db) -> dict[str, dict]:
+    """池内每只基金最近一次分析的信号（库内数据，零上游请求）
+
+    每只基金只取最新一条。analysis_date 原样带出——池内各基金的分析频率
+    不同，有的可能停在几周前，渲染时必须把日期显示出来。
+    """
+    from sqlalchemy import func as _func, select as _select
+
+    from backend.models.analysis_result import AnalysisResult
+    from backend.models.fund import Fund
+
+    latest = _select(
+        AnalysisResult.fund_id, AnalysisResult.analysis_date,
+        AnalysisResult.signal_direction, AnalysisResult.equity_ratio,
+    ).where(AnalysisResult.id.in_(
+        _select(_func.max(AnalysisResult.id)).group_by(AnalysisResult.fund_id)))
+    by_fund = {r.fund_id: r for r in (await db.execute(latest)).all()}
+    funds = (await db.execute(
+        _select(Fund.id, Fund.code).where(Fund.status == "active")
+    )).all()
+    out: dict[str, dict] = {}
+    for f in funds:
+        r = by_fund.get(f.id)
+        if r is None:
+            continue
+        out[f.code] = {
+            "direction": r.signal_direction,
+            "equity_ratio": r.equity_ratio,
+            "date": r.analysis_date.isoformat() if r.analysis_date else None,
+        }
+    return out
+
+
 def map_sectors_to_pool(
     funds: list[dict], sector_rows: list[dict],
 ) -> list[dict]:
@@ -545,12 +714,9 @@ async def collect_facts(
 ) -> dict:
     """组装一份周度事实（事实层唯一入口）
 
-    市场层采集器 + 基金池层；任一采集器失败对应块降级为空并标注，
-    其余块照常产出。上游预算（默认）：指数 5 + 板块 2 + 资金流 1 + 涨停 1~2 +
-    交易日历 1 + 估值 1 + 池内每基金 1（走已有主备降级链）。
-
-    with_policy=True 时额外采集新闻联播政策信号（本周每天 1 请求，≤7）——
-    默认关闭：防封约束下不做"用不上也发"的请求，需要时由入口按开关打开。
+    市场层采集器 + 基金池层；任一采集器失败对应块降级为空（或 None）并记
+    warning，其余块照常产出。with_policy=True 时额外采集新闻联播标题
+    （本周每天 1 请求，≤7）——默认关闭：防封约束下不做"用不上也发"的请求。
     """
     import time as _time
 
@@ -566,31 +732,54 @@ async def collect_facts(
 
     from backend.models.fund import Fund
 
-    # 市场层：并行发起（受 adapter 全局信号量约束，不会打满上游）
+    # 上周的日均成交额：有周度历史就零请求拿到，省掉回补上周的 10 个请求
+    prev_avg = None
+    try:
+        last_key = (filed_week_end(end) - timedelta(days=7)).isoformat()
+        for h in await load_weekly_history(db, limit=6):
+            if h.get("week_end") == last_key:
+                prev_avg = (h.get("turnover") or {}).get("avg_yi")
+    except Exception as e:  # noqa: BLE001 - 读不到历史只是多花几个请求
+        logger.debug(f"读取上周成交额历史失败: {type(e).__name__}")
+
     indices = await _safe("indices", lambda: fetch_indices(end), [])
+    bench = next((i.get("weekly_pct") for i in indices
+                  if i.get("name") == "沪深300"), None)
     sectors = await _safe("sectors", lambda: fetch_sector_rank(),
                           {"rows": [], "source_note": "板块排行不可用"})
-    flow = await _safe("fund_flow", lambda: fetch_market_fund_flow(end),
-                       {"days": [], "weekly_total": None})
+    us_indices = await _safe("us_indices", lambda: fetch_us_indices(end), [])
+    macro = await _safe("macro", lambda: fetch_macro(end),
+                        {"cn10y": None, "us10y": None, "usdcny": None})
+    turnover = await _safe(
+        "turnover", lambda: fetch_turnover(end, prev_avg),
+        {"days": [], "week_total_yi": None, "avg_yi": None,
+         "prev_avg_yi": prev_avg, "wow_pct": None})
     sentiment = await _safe("sentiment", lambda: fetch_sentiment(end),
                             {"limit_up_count": None, "note": "情绪数据不可用"})
     valuation = await _safe("valuation", lambda: fetch_market_valuation(),
                             {"pb_pct_all": None})
-    em_sectors = await _safe("em_sectors", lambda: fetch_sector_snapshot(),
-                             {"rows": [], "source_note": "东财板块快照不可用"})
     policy = None
     if with_policy:
         policy = await _safe("policy", lambda: fetch_policy_signals(end),
                              {"items": [], "note": "政策信号不可用"})
 
-    # 基金池层：周榜 + 暴露解析（赛道映射是纯函数）
+    # 基金池层：周榜 + 信号 + 暴露解析（赛道映射是纯函数）
     pool = await _safe("pool_weekly", lambda: fetch_pool_weekly(db, end), [])
+    signals = await _safe("pool_signals", lambda: fetch_pool_signals(db), {})
     funds_rows = (await db.execute(
-        _select(Fund.code, Fund.exposure_tags).where(Fund.status == "active")
+        _select(Fund.code, Fund.name, Fund.tags, Fund.exposure_tags)
+        .where(Fund.status == "active")
     )).all()
-    expo_by_code = {c: parse_exposure(e) for c, e in funds_rows}
+    expo_by_code = {c: parse_exposure(e) for c, _n, _t, e in funds_rows}
+    overseas = [
+        (n or c) for c, n, t, _e in funds_rows
+        if any(h in (n or "") + (t or "") for h in OVERSEAS_HINTS)
+    ]
     for r in pool:
-        r["exposure"] = expo_by_code.get(r["code"], [])
+        if r.get("weekly_pct") is not None and bench is not None:
+            r["excess"] = round(r["weekly_pct"] - bench, 2)
+        if r["code"] in signals:
+            r["signal"] = signals[r["code"]]
 
     sec_rows = sectors.get("rows") or []
     pool_top, pool_bottom = pool_ranking(pool)
@@ -601,35 +790,33 @@ async def collect_facts(
         "week_range": [_d.isoformat() for _d in week_window(end)],
         "generated_at": None,  # 由入口填（北京时间）
         "indices": indices,
+        "us_indices": us_indices,
+        "macro": macro,
+        "turnover": turnover,
+        "sentiment": sentiment,
+        "valuation": valuation,
+        "policy": policy,   # None = 未启用采集（区别于采集后为空列表）
         "sectors": {
             "top": sec_rows[:RANK_TOP_N],
             "bottom": list(reversed(sec_rows[-RANK_TOP_N:])) if sec_rows else [],
             "all_up": bool(sec_rows) and all(r["pct"] > 0 for r in sec_rows),
             "count": len(sec_rows),
             "source_note": sectors.get("source_note", ""),
+            **sector_summary(sec_rows),
         },
-        "em_sectors": {
-            "top": (em_sectors.get("rows") or [])[:RANK_TOP_N],
-            "bottom": list(reversed((em_sectors.get("rows") or [])[-RANK_TOP_N:]))
-            if em_sectors.get("rows") else [],
-            "count": len(em_sectors.get("rows") or []),
-            "all_up": bool(em_sectors.get("rows")) and all(
-                r["pct"] > 0 for r in em_sectors["rows"]),
-            "source_note": em_sectors.get("source_note", ""),
-        },
-        "fund_flow": flow,
-        "sentiment": sentiment,
-        "valuation": valuation,
-        "policy": policy,   # None = 未启用采集（区别于采集后为空列表）
         "pool": {
+            "rows": pool,
             "top": pool_top,
             "bottom": pool_bottom,
             "count": len(pool),
             "unavailable": sum(1 for r in pool if r["weekly_pct"] is None),
+            "stats": pool_stats(pool, bench),
+            "overseas": overseas,
         },
         "sector_map": map_sectors_to_pool(
             [{"code": r["code"], "name": r["name"],
-              "weekly_pct": r["weekly_pct"], "exposure": r["exposure"]}
+              "weekly_pct": r["weekly_pct"],
+              "exposure": expo_by_code.get(r["code"], [])}
              for r in pool],
             sec_rows,
         )[:12],
@@ -644,26 +831,38 @@ def reset_cache() -> None:
 
 # ── P1：政策信号（新闻联播标题，事实层延伸）──────────────────────────
 
-# 资本市场相关关键词：命中即视为"本周有政策信号"，只做**标题级事实摘录**，
-# 不解读、不推断政策含义（解读交给叙事层并受数字回查约束）。
+# 只做**标题级事实摘录**，不解读、不推断政策含义。关键词分两类：
+# ① 宏观 / 资本市场：直接作用于整体估值与流动性的事件本身；
+# ② 产业：与池内赛道相关的产业政策 / 行业新闻，命中时带上是哪个产业。
+#
+# 不要放裸的"国务院""金融""发改委"——任何一个国务院新闻办见面会都会命中
+# （2026-12-06 那期把"最美医生代表见面会"当成了政策信号）。
 POLICY_KEYWORDS: tuple[str, ...] = (
-    "国务院常务会议", "资本市场", "证监会", "央行", "人民银行", "降准", "降息",
-    "货币政策", "财政政策", "金融", "股市", "汇金", "平准基金", "印花税",
-    "中长期资金", "投融资", "逆周期", "中央经济工作会议", "政治局会议",
-    "国务院", "国家金融监督管理总局", "金融监管总局", "发改委", "设备更新",
+    "国务院常务会议", "中央经济工作会议", "政治局会议", "资本市场", "证监会",
+    "央行", "人民银行", "降准", "降息", "货币政策", "财政政策", "股市",
+    "汇金", "平准基金", "印花税", "中长期资金", "逆周期", "稳市",
+    "国家金融监督管理总局", "金融监管总局", "设备更新", "以旧换新", "促消费",
+)
+POLICY_INDUSTRY_KEYWORDS: tuple[str, ...] = (
+    "半导体", "芯片", "人工智能", "算力", "数字经济", "新能源", "锂电池",
+    "光伏", "储能", "电力", "电网", "军工", "国防", "医药", "医疗", "创新药",
+    "集采", "消费电子", "先进制造", "高端装备", "机器人", "低空经济", "黄金",
 )
 
-# 标题噪声词：命中则剔除（"金融"会带出大量无关的地域/人物新闻）
+# 标题噪声词：命中则剔除。前两行是礼节性 / 文艺类新闻；第三行是同一事件
+# 的衍生稿（评论员文章、学习心得、反响报道）——事件本身那一条已经收了。
 POLICY_NOISE: tuple[str, ...] = (
     "慰问", "会见", "致辞", "访问", "抵达", "出访", "电贺", "唁电", "贺电",
     "文艺", "晚会", "演出", "展览", "文化节", "艺术",
+    "见面会", "评论员文章", "热烈反响", "学习贯彻", "答记者问", "伟大历程",
 )
 
 
 def filter_policy_titles(titles: list[dict]) -> list[dict]:
-    """新闻联播标题 → 资本市场相关政策信号（纯函数，可单测）
+    """新闻联播标题 → 政策信号（纯函数，可单测）
 
-    titles: [{date, title}]。规则：标题含任一 POLICY_KEYWORDS 且不含噪声词。
+    titles: [{date, title}]。规则：不含噪声词，且命中宏观 / 资本市场关键词
+    （kind="宏观/市场"）或产业关键词（kind="产业:半导体"）。
     返回按日期升序；同标题跨日重复只留首条。
     """
     out: list[dict] = []
@@ -674,9 +873,16 @@ def filter_policy_titles(titles: list[dict]) -> list[dict]:
             continue
         if any(n in title for n in POLICY_NOISE):
             continue
+        kind = None
         if any(k in title for k in POLICY_KEYWORDS):
+            kind = "宏观/市场"
+        else:
+            hit = next((k for k in POLICY_INDUSTRY_KEYWORDS if k in title), None)
+            if hit:
+                kind = f"产业:{hit}"
+        if kind:
             seen.add(title)
-            out.append({"date": t.get("date"), "title": title})
+            out.append({"date": t.get("date"), "title": title, "kind": kind})
     return out
 
 
@@ -713,10 +919,7 @@ async def fetch_policy_signals(end: date) -> dict:
         "items": picked,
         "scanned_titles": len(titles),
         "failed_days": failed_days,
-        "note": (
-            "新闻联播标题级摘录（含关键词匹配，未做内容解读）；"
-            "标题在并不等于政策落地，需以官方原文为准"
-        ),
+        "note": "新闻联播标题摘录（关键词匹配，未做内容解读）",
     }
 
 
@@ -724,12 +927,13 @@ async def fetch_policy_signals(end: date) -> dict:
 #
 # 复用项目通用 KV 缓存（fund_cache_service.get/set_cached_json）：一个键存
 # {week_end: 精简 facts} 的字典，与现有 extended_detail 的用法同构，
-# 不新建表。落库的是精简版（指数周涨跌/板块榜/资金流累计/情绪/估值/池内榜），
-# 不含逐日明细——每周几 KB。
+# 不新建表。落库的是精简版（指数周涨跌/板块榜与资金/成交额/情绪/估值/池内榜
+# 与整体统计），不含逐日明细——每周几 KB。
 #
 # 用途：有了历史才能回答"上一次 PB 分位在这个位置是哪周、之后怎样"这类问题；
-# 也是后续做周度观点回看的数据基础。只存事实，不存 LLM 叙事（叙事有编造风险，
-# 且可由 facts 重新生成）。
+# 下周的成交额环比也从这里取上周的日均（省 10 个请求）；也是后续做周度
+# 观点回看的数据基础。只存事实，不存 LLM 叙事（叙事有编造风险，且可由
+# facts 重新生成）。
 
 WEEKLY_FACTS_KEY = "weekly_facts"
 WEEKLY_FACTS_MAX_WEEKS = 260   # 5 年，防止无限增长
@@ -741,10 +945,13 @@ def slim_facts_for_storage(facts: dict) -> dict:
     """facts → 落库精简版（纯函数；去掉逐日明细与大数组）"""
     def top(rows, n=_SLIM_POOL_N):
         return [
-            {k: r.get(k) for k in ("name", "code", "pct", "weekly_pct") if k in r}
+            {k: r.get(k) for k in ("name", "code", "pct", "weekly_pct", "excess",
+                                   "net_flow") if k in r}
             for r in (rows or [])[:n]
         ]
-    flow = facts.get("fund_flow") or {}
+    sec = facts.get("sectors") or {}
+    turnover = facts.get("turnover") or {}
+    pool = facts.get("pool") or {}
     return {
         "week_end": facts.get("week_end"),
         "indices": [
@@ -752,24 +959,31 @@ def slim_facts_for_storage(facts: dict) -> dict:
              "last_close": i.get("last_close")}
             for i in facts.get("indices") or []
         ],
+        "us_indices": [
+            {"name": i.get("name"), "weekly_pct": i.get("weekly_pct")}
+            for i in facts.get("us_indices") or []
+        ],
         "sectors": {
-            "top": top((facts.get("sectors") or {}).get("top"), 5),
-            "bottom": top((facts.get("sectors") or {}).get("bottom"), 5),
-            "count": (facts.get("sectors") or {}).get("count"),
+            "top": top(sec.get("top"), 5),
+            "bottom": top(sec.get("bottom"), 5),
+            "count": sec.get("count"),
+            "up_count": sec.get("up_count"),
+            "down_count": sec.get("down_count"),
+            "net_total": sec.get("net_total"),
         },
-        "fund_flow": {
-            "weekly_total": flow.get("weekly_total"),
-            "weekly_by_tier": flow.get("weekly_by_tier"),
-        },
+        "turnover": {k: turnover.get(k)
+                     for k in ("week_total_yi", "avg_yi", "wow_pct")},
+        "macro": facts.get("macro") or None,
         "sentiment": {
             k: (facts.get("sentiment") or {}).get(k)
             for k in ("date", "limit_up_count", "prev_limit_up_avg_pct")
         },
         "valuation": facts.get("valuation"),
         "pool": {
-            "top": top((facts.get("pool") or {}).get("top")),
-            "bottom": top((facts.get("pool") or {}).get("bottom")),
-            "count": (facts.get("pool") or {}).get("count"),
+            "top": top(pool.get("top")),
+            "bottom": top(pool.get("bottom")),
+            "count": pool.get("count"),
+            "stats": pool.get("stats") or None,
         },
     }
 
@@ -971,7 +1185,12 @@ async def run_weekly_job(
             from datetime import timedelta as _td
 
             rel = await release_events(end + _td(days=1), end + _td(days=7))
-            calendar = build_calendar(end, release=rel)
+            # 交易日历用来推算下周的 A 股休市；日历覆盖到年底，多取一个月足够
+            calendar = build_calendar(
+                end, release=rel,
+                trade_dates=await _recent_trade_dates(end + _td(days=30)),
+                overseas_funds=(facts.get("pool") or {}).get("overseas") or [],
+            )
         except Exception as e:  # noqa: BLE001
             out["errors"].append(f"calendar: {type(e).__name__}")
 
