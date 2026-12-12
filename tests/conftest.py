@@ -15,7 +15,15 @@
 需要验证真实网络行为的测试应显式覆盖（monkeypatch 覆盖本 fixture 的补丁）；
 要驱动这两个服务自身逻辑（负缓存/合并）的用例请 request `real_valuation_services`。
 其余轻量接口（ETF spot/个股快照/fundgz 单只）由各测试自行 mock。
+
+2026-12-12 起另有一道 socket 层兜底（`_block_real_network`）：上面按服务逐个
+屏蔽只能覆盖"已知的重请求"，新代码在用例里走到真实数据源时不会有人发现
+（实测：每日简报用例经调仓引擎每轮全量真实请求东财约 17 次，周报日历用例
+请求新浪交易日历 1 次）。现在任何连向本机以外的 connect 都会抛错，并在该
+用例结束时判为失败。确实要联网的用例打 `@pytest.mark.allow_network`。
 """
+
+import socket
 
 import pytest
 
@@ -94,6 +102,52 @@ def _block_heavy_network(monkeypatch):
     # 雪球基本信息交叉源（每次标签刷新逐基金请求）
     import backend.services.fund_tag_service as _ft
     monkeypatch.setattr(_ft, "fetch_xq_basic", lambda code: None)
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "allow_network: 该用例允许真实联网（docstring 里写明为什么必须联网）")
+
+
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+_ORIGINAL_CONNECT = socket.socket.connect
+_ORIGINAL_CONNECT_EX = socket.socket.connect_ex
+
+
+class NetworkBlockedInTests(RuntimeError):
+    """测试进程不允许连外网（被测代码拿到的是一个普通异常，走各自的降级分支）"""
+
+
+@pytest.fixture(autouse=True)
+def _block_real_network(request, monkeypatch):
+    """socket 层禁网兜底：连向本机以外一律抛错，用例结束时报出是谁、连了哪里"""
+    if request.node.get_closest_marker("allow_network") is not None:
+        yield
+        return
+    attempts = []
+
+    def _remote(address):
+        # 只拦 (host, port) 形式的地址；AF_UNIX 等本机地址放行
+        return isinstance(address, tuple) and address[0] not in _LOCAL_HOSTS
+
+    def _connect(self, address, *a, **k):
+        if _remote(address):
+            attempts.append(address[:2])
+            raise NetworkBlockedInTests(f"测试不得联网: {address[:2]}")
+        return _ORIGINAL_CONNECT(self, address, *a, **k)
+
+    def _connect_ex(self, address, *a, **k):
+        if _remote(address):
+            attempts.append(address[:2])
+            raise NetworkBlockedInTests(f"测试不得联网: {address[:2]}")
+        return _ORIGINAL_CONNECT_EX(self, address, *a, **k)
+
+    monkeypatch.setattr(socket.socket, "connect", _connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", _connect_ex)
+    yield
+    assert not attempts, (
+        "本用例尝试连接真实数据源（测试不得触发限流）：%s —— 请给对应的采集器 / 服务打桩；"
+        "确实需要联网时加 @pytest.mark.allow_network 并写明理由" % sorted(set(attempts)))
 
 
 @pytest.fixture(autouse=True)

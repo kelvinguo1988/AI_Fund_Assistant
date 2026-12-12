@@ -187,6 +187,37 @@ async def _seed_brief_data(db):
     return db
 
 
+@pytest.fixture
+def _no_brief_network(monkeypatch):
+    """简报上下文有三块各自会打真实行情源：调仓引擎（东财净值）、因子诊断
+    （东财 ETF 历史 → 场外降级）、市场环境快照（乐咕 / 中证指数 / 同花顺涨跌分布）。
+    此前每跑一轮全量测试都会真的发这几十个请求——测试不得触发限流。
+    这几个用例只断言简报结构，三块全部桩掉。"""
+    from types import SimpleNamespace
+
+    from backend.ai.factor_audit import FactorAuditService
+    from backend.ai.rebalance import RebalanceService
+    from backend.services import market_regime_service as mrs
+
+    async def _analyze(self, *a, **k):
+        return SimpleNamespace(to_dict=lambda: {
+            "holdings_mode": "equal_weight_approx", "sells": [], "buys": [],
+            "buy_blocked": [], "watch": [], "swaps": [], "constraints": [],
+            "caveats": []})
+
+    async def _audit(self, *a, **k):
+        return SimpleNamespace(factor_ic=[], window_start=None, window_end=None,
+                               ic_sampling=None, caveats=[], whipsaw_top=[])
+
+    async def _snap(self):
+        return SimpleNamespace(regime=None, valuation_percentile=None,
+                               adv_decline_ratio=None, margin_change_pct_7d=None)
+
+    monkeypatch.setattr(RebalanceService, "analyze", _analyze)
+    monkeypatch.setattr(FactorAuditService, "audit", _audit)
+    monkeypatch.setattr(mrs.MarketRegimeService, "get_snapshot", _snap)
+
+
 class TestDailyBrief:
     def test_preset_registered(self):
         from backend.ai_tools.registry import _REGISTRY
@@ -197,7 +228,7 @@ class TestDailyBrief:
         assert set(preset["allowed_tools"]) <= set(_REGISTRY)
 
     @pytest.mark.asyncio
-    async def test_build_brief_payload(self, db_session):
+    async def test_build_brief_payload(self, db_session, _no_brief_network):
         await _seed_brief_data(db_session)
         from types import SimpleNamespace
         from backend.services import market_regime_service as mrs
@@ -219,7 +250,7 @@ class TestDailyBrief:
         assert isinstance(payload["caveats"], list)
 
     @pytest.mark.asyncio
-    async def test_run_collect_returns_final(self, _seed_config, db_session):
+    async def test_run_collect_returns_final(self, _seed_config, db_session, _no_brief_network):
         db = _seed_config
         await _seed_brief_data(db)
         from types import SimpleNamespace
@@ -241,7 +272,7 @@ class TestDailyBrief:
         assert "signal_overview" in system_msg
 
     @pytest.mark.asyncio
-    async def test_run_collect_unknown_task_and_error(self, db_session):
+    async def test_run_collect_unknown_task_and_error(self, db_session, _no_brief_network):
         from backend.ai.presets import run_collect
         with pytest.raises(ValueError):
             await run_collect(db_session, task="nope")

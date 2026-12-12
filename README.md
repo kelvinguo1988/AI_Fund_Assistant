@@ -36,7 +36,7 @@ AI_Fund_Assistant/
 │   ├── src/hooks/              # 自定义 Hooks（当前只有 AI 对话 useAIChat；分析走 src/api + 页面内逻辑）
 │   └── nginx.conf              # Nginx（API 反向代理 + SPA）
 ├── android/                    # Android 原生客户端（Kotlin/Compose，独立构建，不参与 Docker 部署；服务器地址在 App 内配置）
-├── tests/                      # pytest 用例（39 个文件；conftest 默认屏蔽重接口数据源，零真实上游请求）
+├── tests/                      # pytest 用例（conftest 屏蔽重接口数据源 + socket 层禁止出网，零真实上游请求）
 ├── docs/                       # CHANGELOG / 量化裁定 / 审查报告 / 架构图
 ├── docker-compose.yml          # 生产部署（backend + frontend 两个服务）
 ├── docker-compose.dev.yml      # 开发模式（源码挂载 + --reload + DEBUG）
@@ -232,8 +232,7 @@ cd frontend && npx tsc --noEmit && npm run build
 
 - **CI（`.github/workflows/ci.yml`）**：push / PR 到 `main` 时跑两条 job —— `backend-tests`（python 3.9 对齐后端
   `python:3.9-slim`，`PYTHONPATH=. pytest -q`）与 `frontend-build`（node 20 对齐前端 `node:20-alpine`，`npm ci && npm run build`）。
-  测试用例本身**零真实上游请求、不依赖 .env**（`tests/conftest.py` 全局屏蔽"单次请求量大"的申购状态全表与乐咕 PE 历史两个调用源，
-  红线是"测试可以慢但不要触发限流"），所以 CI 不会去打数据源。
+  测试用例本身**零真实上游请求、不依赖 .env**：`tests/conftest.py` 全局屏蔽"单次请求量大"的申购状态全表、乐咕 / 中证指数估值、美股择时面板，并自 2026-12-12 起在 **socket 层兜底禁网**——任何连向本机以外的请求都会抛错并让该用例判失败（此前每日简报的 3 个用例每跑一轮都会真的请求东财 / 乐咕 / 同花顺几十次，按服务逐个屏蔽的清单发现不了；确实需要联网的用例打 `@pytest.mark.allow_network` 并写明理由）。红线是"测试可以慢但不要触发限流"，所以 CI 不会去打数据源。lint / type-check 工具链（ruff、mypy、eslint）尚未接入，属后续项。
 
 ---
 
