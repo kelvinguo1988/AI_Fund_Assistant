@@ -168,7 +168,7 @@ class TestRenderSummary:
         html = render_summary(_facts(), {"text": "", "audit": None, "model": "",
                                          "error": "模型调用失败: RuntimeError"})
         assert "本周摘要" in html and "AI 综述" in html
-        assert "AI 综述未生成（模型调用失败: RuntimeError）" in html
+        assert "AI 综述未生成：模型调用失败: RuntimeError。以下由事实数据自动汇总。" in html
         assert "以下由事实数据自动汇总" in html
         assert "<li>市场：上证综指 +0.29%" in html
 

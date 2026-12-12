@@ -549,8 +549,9 @@ def render_summary(facts: dict, narrative: Optional[dict] = None,
     items = "".join(f"<li>{esc(s)}</li>" for s in lines)
     head = ""
     if narrative and narrative.get("error"):
-        head = (f'<p class="dim" style="margin:0 0 8px">AI 综述未生成'
-                f'（{esc(narrative["error"])}），以下由事实数据自动汇总。</p>')
+        # 冒号句式：原因本身常带括号（"模型凭证失效（…）"），再套一层会嵌套
+        head = (f'<p class="dim" style="margin:0 0 8px">AI 综述未生成：'
+                f'{esc(narrative["error"])}。以下由事实数据自动汇总。</p>')
     return _card("本周摘要", head + f'<ul class="sum">{items}</ul>')
 
 
