@@ -49,9 +49,12 @@ RANK_TOP_N = 8
 # 行业主力净流入榜取前/后 N 名
 FLOW_TOP_N = 6
 
-# 名称 / 标签命中即视为有海外或港股暴露（下周日历据此标注"关联持仓"）
+# 名称 / 标签命中即视为主要投海外（下周日历据此标注"关联持仓"）。
+# 不收"港股"：池内不少 A 股基金带着"含港股"标签（只是可以通过港股通买一点
+# 港股），把它们算成海外持仓会让"关联"名单失真（2026-12-12 实测 9 只里 4 只
+# 是这种）。
 OVERSEAS_HINTS: tuple[str, ...] = (
-    "QDII", "港股", "海外", "美股", "美元", "纳斯达克", "标普", "道琼斯",
+    "QDII", "海外", "美股", "美元", "纳斯达克", "标普", "道琼斯",
     "恒生", "亚洲", "全球", "互认",
 )
 
@@ -354,8 +357,10 @@ async def fetch_turnover(end: date, prev_avg: Optional[float] = None) -> dict:
     """两市成交额：本周逐日、合计、日均，以及相对上周的缩量 / 放量（%）
 
     口径 = 上证所股票成交金额 + 深交所股票成交金额（交易所官方日报，各
-    1 请求 / 日）。外部周报用"上证综指 + 深证成指"的成交额当两市成交额，
-    但深证成指只有 500 只成分股，会明显低估——这里用交易所全市场口径。
+    1 请求 / 日）。外部周报用指数日线（上证综指 + 深证成指）的成交额来算，
+    2026-12-11 那期两种算法的结果基本一致（日均都是 1.59 万亿、缩量约 18%，
+    逐日相差不到 0.01 万亿）——互为印证；这里用交易所日报，口径写得清楚，
+    也不依赖指数行情接口。
 
     请求上限：本周 5 个交易日 × 2 = 10。上周的日均优先用调用方传入的
     prev_avg（来自周度历史，零请求），没有才回补上周的 10 个请求。
@@ -667,16 +672,21 @@ def map_sectors_to_pool(
     strong = ranked[:cut]
     weak = ranked[-cut:]
 
-    fund_sector: dict[str, list[tuple[str, float]]] = {}
+    fund_sector: dict[str, list[tuple]] = {}
     for f in funds:
-        hits: list[tuple[str, float]] = []
+        # 同一条赛道标签可能命中好几个同名的行业（"家电" ⊂ 小家电 / 黑色家电 /
+        # 白色家电）。暴露占比只有一份，不能每个行业都记一次——每条标签每一侧
+        # 只留波动最大的那个行业
+        by_label: dict[tuple[str, str], tuple] = {}
         for label, _n, pct in f.get("exposure") or []:
             for grp, tag in ((strong, "强"), (weak, "弱")):
                 for s in grp:
                     n = s["name"]
                     if n and (n in label or label in n):
-                        hits.append((n, pct, tag, s["pct"]))
-        fund_sector[f["code"]] = hits
+                        key = (label, tag)
+                        if key not in by_label or abs(s["pct"]) > abs(by_label[key][3]):
+                            by_label[key] = (n, pct, tag, s["pct"])
+        fund_sector[f["code"]] = list(by_label.values())
 
     out: list[dict] = []
     for f in funds:

@@ -15,6 +15,7 @@
 读者无从分辨。回查把"模型说了什么"变成"模型说的每个数都能对账"。
 """
 
+import asyncio
 import logging
 import re
 from typing import Optional
@@ -126,6 +127,26 @@ def annotate_unverified(text: str, facts: dict) -> str:
     )
 
 
+# 凭证类故障的特征（Trae / Qoder 这类凭证库模型的 refresh token 过期、API key 失效）
+_CREDENTIAL_RE = re.compile(
+    r"refresh token|token.{0,40}(invalid|无效|过期|expired)|HTTP 40[13]|unauthorized|api.?key",
+    re.I,
+)
+
+
+def _failure_reason(e: Exception) -> str:
+    """模型调用失败的原因归类——给报告读者一句话结论。
+
+    不回显原始报错：里面可能带凭证片段，而且"RuntimeError"对读者没有信息量。
+    """
+    msg = str(e)
+    if isinstance(e, asyncio.TimeoutError) or "timeout" in msg.lower():
+        return "模型调用超时"
+    if _CREDENTIAL_RE.search(msg):
+        return "模型凭证失效（凭证库模型需重新登录，或在系统设置里换一个模型）"
+    return f"模型调用失败: {type(e).__name__}"
+
+
 async def narrate(db, facts: dict, provider=None) -> dict:
     """让 LLM 把 facts 写成叙事（系统设置里的模型；失败/关闭时如实返回原因）
 
@@ -162,7 +183,7 @@ async def narrate(db, facts: dict, provider=None) -> dict:
         logger.warning(f"周报叙事生成失败: {type(e).__name__}: {e}")
         return {"text": "", "audit": None,
                 "model": getattr(provider, "model_name", "") or "",
-                "error": f"模型调用失败: {type(e).__name__}"}
+                "error": _failure_reason(e)}
 
     text = (raw or "").strip()
     audit = audit_numbers(text, facts)

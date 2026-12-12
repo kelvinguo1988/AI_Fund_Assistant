@@ -189,7 +189,7 @@ const WeeklyReportPage: React.FC = () => {
           </Button>
           <Button variant="contained" onClick={() => void runNow()} disabled={running}>
             {running ? <CircularProgress size={18} sx={{ mr: 1 }} /> : <ReportIcon sx={{ mr: 1 }} />}
-            {running ? '生成中（约 3~8 分钟）…' : '立即生成本周'}
+            {running ? '生成中（约 1~3 分钟）…' : '立即生成本周'}
           </Button>
         </Stack>
       </Box>

@@ -124,6 +124,19 @@ class TestSectorMap:
                   "exposure": [("光模块/CPO", 2, 7.6)]}]
         assert wrs.map_sectors_to_pool(funds, self.SECTORS) == []
 
+    def test_one_track_label_counted_once(self):
+        """"家电"这一条暴露会同时命中小家电 / 黑色家电 / 白色家电（线上 2026-12-12
+        实测：各显示一次"暴露 4.5%"，看着像 13.5%）。暴露占比只有一份——每一侧只留
+        波动最大的那个行业"""
+        sectors = [{"name": "小家电", "pct": 4.15}, {"name": "黑色家电", "pct": 2.74},
+                   {"name": "白色家电", "pct": 1.71}]
+        sectors += [{"name": f"行业{i}", "pct": 1.0 - i * 0.5} for i in range(12)]
+        funds = [{"code": "008715", "name": "价值驱动", "weekly_pct": 2.59,
+                  "exposure": [("家电", 1, 4.5)]}]
+        out = wrs.map_sectors_to_pool(funds, sectors)
+        assert out[0]["sectors"] == [
+            {"name": "小家电", "side": "强", "exposure_pct": 4.5, "sector_pct": 4.15}]
+
     def test_empty_sectors(self):
         assert wrs.map_sectors_to_pool([{"code": "x", "name": "y", "exposure": []}], []) == []
         assert wrs.map_sectors_to_pool([], self.SECTORS) == []
@@ -528,8 +541,11 @@ async def test_collect_facts_maps_pool_from_db_tags(db_session, monkeypatch):
         Fund(code="017103", name="大摩数字经济混合C", fund_type="otc", status="active",
              exposure_tags="消费电子×2 20.0% (覆盖20%)"),
         Fund(code="513100", name="纳斯达克ETF", fund_type="etf", status="active", tags="QDII"),
+        # A 股基金常见的"含港股"标签（只是可以通过港股通买一点港股）不算海外持仓
+        Fund(code="008715", name="景顺长城价值驱动一年持有混合", fund_type="otc",
+             status="active", tags="混合型-灵活,含港股,价值"),
         Fund(code="000003", name="已停用", fund_type="otc", status="disabled",
-             exposure_tags="消费电子×2 20.0%"),
+             exposure_tags="消费电子×2 20.0%", tags="QDII,港股"),
     ])
     await db_session.commit()
     wrs.reset_cache()

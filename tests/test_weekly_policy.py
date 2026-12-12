@@ -88,6 +88,29 @@ class TestNarrate:
         assert r["text"] == "" and "RuntimeError" in r["error"]
 
     @pytest.mark.asyncio
+    async def test_expired_credential_reads_as_actionable_reason(self, db_session):
+        """线上 2026-12-12：模型走 Trae 凭证、refresh token 失效。报告里原先只写
+        "模型调用失败: RuntimeError"，读者看不出该去重新登录"""
+        class P:
+            model_name = "deepseek-v4.1-flash"
+
+            async def chat(self, **kw):
+                raise RuntimeError(
+                    'Trae CN 换 token 失败: HTTP 401 {"Error":"Token 无效：refresh token is invalid."}')
+        r = await wn.narrate(db_session, {"indices": []}, provider=P())
+        assert r["error"] == "模型凭证失效（凭证库模型需重新登录，或在系统设置里换一个模型）"
+        assert "token" not in r["error"]            # 不回显原始报错
+
+    def test_failure_reason_classes(self):
+        import asyncio
+
+        assert wn._failure_reason(RuntimeError("boom")) == "模型调用失败: RuntimeError"
+        assert wn._failure_reason(asyncio.TimeoutError()) == "模型调用超时"
+        assert wn._failure_reason(RuntimeError("request timeout after 25s")) == "模型调用超时"
+        assert wn._failure_reason(RuntimeError("HTTP 401 Unauthorized")) == \
+            "模型凭证失效（凭证库模型需重新登录，或在系统设置里换一个模型）"
+
+    @pytest.mark.asyncio
     async def test_fabricated_number_is_annotated(self, db_session):
         class P:
             model_name = "fake"

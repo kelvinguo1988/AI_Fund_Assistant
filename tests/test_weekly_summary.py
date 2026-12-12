@@ -91,6 +91,20 @@ class TestBuildSummary:
                  "turnover": {"avg_yi": 12000.0, "wow_pct": None}}
         assert build_summary(facts) == ["市场：上证综指 +0.29%。", "成交：本周日均 1.20 万亿。"]
 
+    def test_tracks_grouped_by_fund(self):
+        """同一只基金暴露几个行业只出现一次（线上实测：一只基金被重复了三遍）"""
+        facts = {"sector_map": [
+            {"name": "基金甲", "sectors": [
+                {"name": "小家电", "side": "强", "sector_pct": 4.15},
+                {"name": "黑色家电", "side": "强", "sector_pct": 2.74},
+                {"name": "白色家电", "side": "强", "sector_pct": 1.71},
+                {"name": "消费电子", "side": "弱", "sector_pct": -4.09}]},
+            {"name": "基金乙", "sectors": [{"name": "军工", "side": "弱", "sector_pct": -5.56}]},
+        ]}
+        assert build_summary(facts) == [
+            "赛道：吃到本周强势行业的是 基金甲（小家电 +4.15%、黑色家电 +2.74%）；"
+            "暴露在弱势行业的是 基金甲（消费电子 -4.09%）、基金乙（军工 -5.56%）。"]
+
     def test_no_calendar_no_next_week_line(self):
         lines = build_summary(_facts())
         assert len(lines) == 7 and not lines[-1].startswith("下周")

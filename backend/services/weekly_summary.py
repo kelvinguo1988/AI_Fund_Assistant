@@ -140,18 +140,21 @@ def _pool(facts: dict) -> Optional[str]:
 
 
 def _tracks(facts: dict) -> Optional[str]:
-    strong, weak = [], []
+    """赛道映射 → 按基金归并：同一只基金暴露几个行业只出现一次（每侧最多列 2 个行业）"""
+    groups = {"强": [], "弱": []}
     for r in facts.get("sector_map") or []:
-        for s in r.get("sectors") or []:
-            name = f"{r['name']}（{s['name']} {_pct(s['sector_pct'])}）"
-            (strong if s["side"] == "强" else weak).append(name)
-    if not strong and not weak:
+        for side in ("强", "弱"):
+            hits = [f"{s['name']} {_pct(s['sector_pct'])}"
+                    for s in r.get("sectors") or [] if s.get("side") == side]
+            if hits:
+                groups[side].append(f"{r['name']}（{'、'.join(hits[:2])}）")
+    if not groups["强"] and not groups["弱"]:
         return None
     parts = []
-    if strong:
-        parts.append("吃到本周强势行业的是 " + "、".join(strong[:3]))
-    if weak:
-        parts.append("暴露在弱势行业的是 " + "、".join(weak[:3]))
+    if groups["强"]:
+        parts.append("吃到本周强势行业的是 " + "、".join(groups["强"][:3]))
+    if groups["弱"]:
+        parts.append("暴露在弱势行业的是 " + "、".join(groups["弱"][:3]))
     return "赛道：" + "；".join(parts) + "。"
 
 
