@@ -79,11 +79,12 @@ def _sectors(facts: dict) -> Optional[str]:
     if bottom:
         parts.append(f"{bottom[0]['name']} {_pct(bottom[0].get('pct'))} 领跌")
     flow = []
-    if sec.get("net_total") is not None:
-        flow.append(f"全部行业合计净{'流入' if sec['net_total'] >= 0 else '流出'} "
-                    f"{abs(sec['net_total']):,.2f} 亿")
-    if sec.get("flow_in_count") is not None:
-        flow.append(f"净流入 {sec['flow_in_count']} 个、净流出 {sec['flow_out_count']} 个")
+    # 不再报"全部行业合计净流出 -1127 亿"这类绝对值：同花顺双边累计口径，
+    # 量级比东财/数据宝大单单边口径大近 10 倍，直接报会被用户当成算错
+    # （2026-12-13 反馈）。改为报"流入/流出行业数"这种量级稳定的结构信息，
+    # 行业间相对排行（谁流入最多/谁流出最多）同口径可比，保留。
+    if sec.get("flow_in_count") is not None and sec.get("flow_out_count") is not None:
+        flow.append(f"净流入 {sec['flow_in_count']} 个行业、净流出 {sec['flow_out_count']} 个")
     if sec.get("flow_top"):
         ft = sec["flow_top"][0]
         flow.append(f"{ft['name']}净流入最多（{ft['net_flow']:+,.2f} 亿）")
@@ -92,7 +93,7 @@ def _sectors(facts: dict) -> Optional[str]:
         flow.append(f"{fb['name']}净流出最多（{fb['net_flow']:+,.2f} 亿）")
     s = "行业：" + "；".join(parts) + "。"
     if flow:
-        s += "主力资金（近 5 个交易日，同花顺口径）：" + "，".join(flow) + "。"
+        s += "主力资金（近 5 个交易日，同花顺行业口径，各行业横向可比）：" + "，".join(flow) + "。"
     return s
 
 

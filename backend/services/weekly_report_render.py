@@ -171,9 +171,12 @@ def render_kpi(facts: dict) -> str:
         if t.get("wow_pct") is not None:
             sub = f'较上周{"放量" if t["wow_pct"] > 0 else "缩量"} {abs(t["wow_pct"]):.1f}%'
         cards.append(_kpi("日均成交额", fmt_yi(t["avg_yi"]), sub))
-    if sec.get("net_total") is not None:
-        cards.append(_kpi("行业主力净流入（5 日）",
-                          fmt_yi(sec["net_total"], signed=True), "同花顺口径"))
+    # 不再用 net_total 当 KPI：同花顺双边累计口径，量级比东财/数据宝大近 10 倍，
+    # 单独摆一个大数会被用户当成算错（2026-12-13 反馈）。改报结构信息。
+    if sec.get("flow_in_count") is not None and sec.get("flow_out_count") is not None:
+        cards.append(_kpi("行业资金（5 日）",
+                          f'{sec["flow_in_count"]} 进 / {sec["flow_out_count"]} 出',
+                          "同花顺行业口径，行业间可比"))
     if val.get("pb_pct_all") is not None:
         sub = (f'近10年 {val["pb_pct_10y"]:.1f}%' if val.get("pb_pct_10y") is not None else "")
         cards.append(_kpi("全A PB 历史分位", f'{val["pb_pct_all"]:.1f}%', sub))
@@ -400,11 +403,15 @@ def render_sectors(facts: dict) -> str:
                  f'{col("行业周度跌幅榜", bottom, "#2e9e5b", "pct", fmt_pct)}</div>')
     if flow_top:
         line = ""
-        if sec.get("net_total") is not None:
-            line = (f'<p class="note">近 5 个交易日主力资金：净流入 {sec.get("flow_in_count", 0)} 个行业、'
-                    f'净流出 {sec.get("flow_out_count", 0)} 个，全部行业合计 '
-                    f'<b>{fmt_num(sec["net_total"], " 亿", signed=True)}</b>。'
-                    '<span class="dim">同花顺口径，与东财 / 新闻稿常引的口径数值不同。</span></p>')
+        if sec.get("flow_in_count") is not None and sec.get("flow_out_count") is not None:
+            # 去掉"全部行业合计 XXX 亿"：同花顺双边累计口径，与东财/数据宝
+            # 大单单边口径差近 10 倍，绝对额并列展示会误导（2026-12-13 反馈）。
+            # 只报量级稳定的"流入/流出行业数"，行业间相对排行同口径可比、保留。
+            line = (f'<p class="note">近 5 个交易日主力资金：净流入 '
+                    f'<b>{sec.get("flow_in_count", 0)}</b> 个行业、净流出 '
+                    f'<b>{sec.get("flow_out_count", 0)}</b> 个。'
+                    '<span class="dim">同花顺行业口径（各行业间可比），与东财/新闻稿的'
+                    '大单单边口径量级不同，勿直接对标其"全市场净流入"绝对值。</span></p>')
         body += (f'<div class="cols" style="margin-top:18px">'
                  f'{col("主力净流入 TOP", flow_top, "#d9453c", "net_flow", fmt_flow)}'
                  f'{col("主力净流出 TOP", flow_bottom, "#2e9e5b", "net_flow", fmt_flow)}</div>'

@@ -52,7 +52,7 @@ class TestSlim:
         assert slim["turnover"]["avg_yi"] == 15000.0 and slim["turnover"]["wow_pct"] == -16.67
         assert slim["macro"]["cn10y"]["value"] == 1.85
         assert slim["pool"]["stats"]["avg"] == 9.0
-        assert slim["sectors"]["net_total"] == -651.19
+        assert "net_total" not in slim["sectors"]    # 落库也去掉误导性的绝对净额
 
 
 class TestStore:

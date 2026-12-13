@@ -223,7 +223,10 @@ def _compact_facts(facts: dict) -> str:
             "count": facts.get("sectors", {}).get("count"),
             "up_count": facts.get("sectors", {}).get("up_count"),
             "down_count": facts.get("sectors", {}).get("down_count"),
-            "net_total": facts.get("sectors", {}).get("net_total"),
+            # 不传 net_total：同花顺双边累计口径，AI 引用会产出误导的"合计净流出 XXX 亿"
+            # （2026-12-13 反馈）。只给行业间可比的涨跌/流入排行与流入流出行业数。
+            "flow_in_count": facts.get("sectors", {}).get("flow_in_count"),
+            "flow_out_count": facts.get("sectors", {}).get("flow_out_count"),
         },
         "sentiment": facts.get("sentiment"),
         "valuation": facts.get("valuation"),

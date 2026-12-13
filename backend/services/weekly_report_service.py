@@ -426,6 +426,12 @@ def sector_summary(rows: list[dict], n: int = FLOW_TOP_N) -> dict:
 
     净额单位：亿元（同花顺「净额」列原样）。net_total 是全部行业合计，即
     同花顺口径的全市场主力净流入——与东财 / 新闻稿口径数值不同，不可直接比。
+
+    ⚠️ 口径陷阱（2026-12-13 用户反馈）：同花顺「净额」把每个行业里所有个股的
+    主动买入/卖出**双边**累计，全 90 行业加总后量级明显大于东财/数据宝的
+    「大单单边净额」。实测同一周：同花顺加总 -1127 亿 vs 数据宝 -112 亿，
+    差近 10 倍——都是各自口径下的"对"数，但并列展示会让用户以为系统算错。
+    net_total 保留供内部/测试，展示层不再当"全市场主力净流入"直接报绝对值。
     """
     pcts = [r["pct"] for r in rows if r.get("pct") is not None]
     flows = sorted((r for r in rows if r.get("net_flow") is not None),
@@ -442,6 +448,8 @@ def sector_summary(rows: list[dict], n: int = FLOW_TOP_N) -> dict:
         "flow_in_count": sum(1 for r in flows if r["net_flow"] > 0),
         "flow_out_count": sum(1 for r in flows if r["net_flow"] < 0),
         "net_total": round(sum(r["net_flow"] for r in flows), 2) if flows else None,
+        "flow_caliber": "同花顺行业净额口径（双边累计，量级大于东财/数据宝大单单边口径，"
+                        "跨口径不可直接比较；行业间相对排行同口径可比）",
         "flow_count": len(flows),
     }
 
@@ -979,7 +987,12 @@ def slim_facts_for_storage(facts: dict) -> dict:
             "count": sec.get("count"),
             "up_count": sec.get("up_count"),
             "down_count": sec.get("down_count"),
-            "net_total": sec.get("net_total"),
+            # net_total 不再传给叙事：同花顺双边累计口径，量级比东财/数据宝大
+            # 近 10 倍，让 AI 引用会产出误导的"合计净流出 XXX 亿"（2026-12-13 反馈）
+            "flow_in_count": sec.get("flow_in_count"),
+            "flow_out_count": sec.get("flow_out_count"),
+            "flow_top": top(sec.get("flow_top"), 3),
+            "flow_bottom": top(sec.get("flow_bottom"), 3),
         },
         "turnover": {k: turnover.get(k)
                      for k in ("week_total_yi", "avg_yi", "wow_pct")},

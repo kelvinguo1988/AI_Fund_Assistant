@@ -736,7 +736,8 @@ class TestRenderDegrade:
         assert one.count('class="card"') == 1 and "—" not in one
         full = render_kpi(_full_facts())
         assert full.count('class="card"') == 5
-        assert "-0.40%" in full and "1.55 万亿" in full and "-651.19 亿" in full
+        # KPI 不再报"全部行业合计净额 -651.19 亿"（同花顺双边口径会误导），改报流入/流出行业数
+        assert "-0.40%" in full and "1.55 万亿" in full and "20 进 / 70 出" in full
         assert "16.5%" in full and "缩量 13.9%" in full
 
     def test_pool_table_lists_every_fund(self):

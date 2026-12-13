@@ -102,6 +102,7 @@ class TestCompactFacts:
         assert slim["us_indices"] == [{"name": "纳斯达克", "weekly_pct": -0.5}]
         assert slim["turnover"] == {"week_total_yi": 77000.0, "avg_yi": 15400.0, "wow_pct": -14.44}
         assert slim["macro"]["cn10y"] == {"value": 1.85, "chg": -5.0}
-        assert slim["sectors"]["net_total"] == -651.19 and slim["sectors"]["down_count"] == 30
+        assert "net_total" not in slim["sectors"]           # 同花顺双边口径，不传给叙事
+        assert slim["sectors"]["down_count"] == 30
         assert slim["pool"]["stats"]["avg"] == 9.08 and "rows" not in slim["pool"]
         assert "policy" not in slim                     # 未开启政策采集时不塞空块
