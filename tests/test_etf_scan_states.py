@@ -205,6 +205,97 @@ class TestTencentEtfParser:
         assert r["movers"][0]["code"] == "510300"
 
 
+class TestXueqiuLastResort:
+    """雪球是 ETF 快照链的末级（2026-12-13）：只按代码补，不改全量快照时间戳"""
+
+    @staticmethod
+    def _svc():
+        return _frs.FundRealtimeService.__new__(_frs.FundRealtimeService)
+
+    @pytest.fixture(autouse=True)
+    def _restore_cache(self):
+        cls = _frs.FundRealtimeService
+        saved = (cls._etf_spot_cache, cls._etf_ts, dict(cls._spot_entry_ts))
+        yield
+        cls._etf_spot_cache, cls._etf_ts = saved[0], saved[1]
+        cls._spot_entry_ts.clear()
+        cls._spot_entry_ts.update(saved[2])
+
+    async def test_rows_follow_spot_schema_and_only_backfilled_codes_are_refreshed(self, monkeypatch):
+        from backend.data_sources import xueqiu_source as xq
+
+        seen = []
+
+        async def _quotes(codes):
+            seen.append(list(codes))
+            return {
+                "510300": {"name": "沪深300ETF华泰柏瑞", "price": 4.056, "pct": -0.64,
+                           "amount": 4444856259.0, "volume": 1e9, "turnover_rate": None,
+                           "time": "2026-12-11 14:59:59", "date": "2026-12-11"},
+                "588000": {"name": "科创50ETF华夏", "price": 1.0, "pct": -1.04,
+                           "amount": 5.0, "volume": 1.0, "turnover_rate": None,
+                           "time": "2026-12-11 14:59:59", "date": "2026-12-11"},
+                "159915": {"name": "没请求的", "price": 1.0, "pct": 0.0, "amount": 1.0,
+                           "volume": 1.0, "turnover_rate": None, "time": "", "date": ""},
+            }
+        monkeypatch.setattr(xq, "get_quotes", _quotes)
+        monkeypatch.setattr(xq, "available", lambda: True)
+        cls = _frs.FundRealtimeService
+        cls._etf_spot_cache = {"510050": {"name": "上证50ETF", "pct": 0.1}}
+        cls._etf_ts = 0.0
+
+        out = await self._svc()._get_etf_spot_xueqiu(["510300", "588000"], 1234.5)
+        row = out["510300"]
+        assert set(row) == {"name", "price", "pct", "time", "date", "iopv", "premium_discount",
+                            "turnover_rate", "volume_ratio", "main_inflow_pct", "amount", "source"}
+        assert row["source"] == "xueqiu_etf" and row["pct"] == -0.64
+        assert row["amount"] == pytest.approx(4444856259.0)
+        assert row["time"] == "2026-12-11 14:59:59" and row["date"] == "2026-12-11"
+        assert row["iopv"] is None and row["volume_ratio"] is None      # 雪球批量行情没有这两个字段
+        assert seen == [["510300", "588000"]] and "159915" not in out   # 没请求的代码不进结果
+        assert "510050" in out                                          # 返回的是合并后的缓存
+        assert cls._etf_ts == 0.0                                       # 全量快照时间戳不动
+        assert cls._spot_entry_ts["etf"] == {"510300": 1234.5, "588000": 1234.5}
+        assert cls._etf_spot_cache["510300"]["pct"] == -0.64
+
+    async def test_skipped_while_xueqiu_is_cooling_down(self, monkeypatch):
+        from backend.data_sources import xueqiu_source as xq
+
+        async def _quotes(codes):
+            raise AssertionError("雪球冷却期内不得发请求")
+        monkeypatch.setattr(xq, "get_quotes", _quotes)
+        monkeypatch.setattr(xq, "available", lambda: False)
+        assert await self._svc()._get_etf_spot_xueqiu(["510300"], 0.0) is None
+
+    async def test_xueqiu_failure_returns_none(self, monkeypatch):
+        """雪球自己负责记错误日志和冷却，这里只返回 None"""
+        from backend.data_sources import xueqiu_source as xq
+
+        async def _quotes(codes):
+            raise xq.XueqiuError("XueqiuError: HTTP 403")
+        monkeypatch.setattr(xq, "get_quotes", _quotes)
+        monkeypatch.setattr(xq, "available", lambda: True)
+        assert await self._svc()._get_etf_spot_xueqiu(["510300"], 0.0) is None
+
+    async def test_empty_or_too_many_codes(self, monkeypatch):
+        from backend.data_sources import xueqiu_source as xq
+        monkeypatch.setattr(xq, "available", lambda: True)
+        assert await self._svc()._get_etf_spot_xueqiu([], 0.0) is None
+        svc = self._svc()
+        svc._source_available = lambda src: True  # type: ignore[method-assign]
+
+        async def _tencent(self, *a, **kw):
+            return None
+
+        async def _xq(self, codes, now):
+            raise AssertionError("超过上限时不该来问雪球")
+        monkeypatch.setattr(_frs.FundRealtimeService, "_get_etf_spot_tencent_on_demand", _tencent)
+        monkeypatch.setattr(_frs.FundRealtimeService, "_get_etf_spot_tencent_full", _tencent)
+        monkeypatch.setattr(_frs.FundRealtimeService, "_get_etf_spot_xueqiu", _xq)
+        too_many = ["%06d" % (510000 + i) for i in range(_frs.XQ_MAX_CODES + 1)]
+        assert await svc._get_etf_spot_degraded(too_many, 0.0) is None
+
+
 class TestDegradedPriorityByCallShape:
     """东财不可用时的分流语义（2026-10-19 审查发现的性能回归护栏）
 
@@ -288,12 +379,15 @@ class TestDegradedPriorityByCallShape:
         out = await svc._get_etf_spot_degraded(["510300"], 0.0)
         assert out and "510300" in out
 
-    async def test_both_links_down_returns_none(self, monkeypatch):
-        """两条链路都不可用 → 诚实返回 None，不拿半张快照冒充全市场"""
+    async def test_all_three_levels_down_returns_none(self, monkeypatch):
+        """腾讯两条链路和雪球都不可用 → 诚实返回 None，不拿半张快照冒充全市场"""
         async def _on_demand(self, codes, now):
             return None
 
         async def _full(self):
+            return None
+
+        async def _xq(self, codes, now):
             return None
 
         monkeypatch.setattr(
@@ -302,8 +396,62 @@ class TestDegradedPriorityByCallShape:
         monkeypatch.setattr(
             _frs.FundRealtimeService, "_get_etf_spot_tencent_full", _full,
         )
+        monkeypatch.setattr(
+            _frs.FundRealtimeService, "_get_etf_spot_xueqiu", _xq,
+        )
         svc = self._svc()
         svc._source_available = lambda src: True  # type: ignore[method-assign]
 
         assert await svc._get_etf_spot_degraded(None, 0.0) is None
         assert await svc._get_etf_spot_degraded(["510300"], 0.0) is None
+
+    async def test_tencent_down_xueqiu_is_the_last_resort(self, monkeypatch):
+        """腾讯两条链路都挂 → 轮到雪球（末级）按代码补"""
+        order = []
+
+        async def _on_demand(self, codes, now):
+            order.append("on_demand")
+            return None
+
+        async def _full(self):
+            order.append("full")
+            return None
+
+        async def _xq(self, codes, now):
+            order.append("xueqiu")
+            return {"510300": {"name": "沪深300ETF华泰柏瑞", "pct": -0.64}}
+        monkeypatch.setattr(
+            _frs.FundRealtimeService, "_get_etf_spot_tencent_on_demand", _on_demand,
+        )
+        monkeypatch.setattr(
+            _frs.FundRealtimeService, "_get_etf_spot_tencent_full", _full,
+        )
+        monkeypatch.setattr(
+            _frs.FundRealtimeService, "_get_etf_spot_xueqiu", _xq,
+        )
+        svc = self._svc()
+        svc._source_available = lambda src: True  # type: ignore[method-assign]
+
+        out = await svc._get_etf_spot_degraded(["510300"], 0.0)
+        assert out and out["510300"]["pct"] == -0.64
+        assert order == ["on_demand", "full", "xueqiu"]
+
+    async def test_full_scan_never_uses_xueqiu(self, monkeypatch):
+        """全市场扫描不接雪球：几十个请求的风险不对等，宁可如实返回 None"""
+        async def _none(*a, **kw):
+            return None
+
+        async def _xq(self, codes, now):
+            raise AssertionError("codes=None（全市场扫描）不得走雪球")
+        monkeypatch.setattr(
+            _frs.FundRealtimeService, "_get_etf_spot_tencent_on_demand", _none,
+        )
+        monkeypatch.setattr(
+            _frs.FundRealtimeService, "_get_etf_spot_tencent_full", _none,
+        )
+        monkeypatch.setattr(
+            _frs.FundRealtimeService, "_get_etf_spot_xueqiu", _xq,
+        )
+        svc = self._svc()
+        svc._source_available = lambda src: True  # type: ignore[method-assign]
+        assert await svc._get_etf_spot_degraded(None, 0.0) is None

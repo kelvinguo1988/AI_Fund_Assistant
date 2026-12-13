@@ -53,6 +53,13 @@ class TestConnectivityTargets:
         names = {t["name"] for t in TARGETS}
         assert "legulegu.com" in names, "连通性诊断缺乐咕，故障时只能靠猜"
 
+    def test_xueqiu_in_targets(self):
+        """雪球是 ETF 快照末级降级和宽基 ETF 量能日线的上游，连通性诊断里要能看到它"""
+        from backend.services.connectivity_service import TARGETS
+
+        names = {t["name"] for t in TARGETS}
+        assert {"xueqiu.com", "stock.xueqiu.com"} <= names
+
     def test_targets_are_well_formed(self):
         from backend.services.connectivity_service import TARGETS
 

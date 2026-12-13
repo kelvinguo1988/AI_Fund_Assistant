@@ -28,6 +28,10 @@ TARGETS: list[dict[str, str]] = [
     # 说明网络可达，不代表接口可用）；接口可用性看 /system/market-temperature。
     {"name": "legulegu.com", "url": "https://legulegu.com"},
     {"name": "qt.gtimg.cn", "url": "https://qt.gtimg.cn"},
+    # 雪球（2026-12-13）：ETF 快照的末级降级、宽基 ETF 量能的日线基准。
+    # 接口要匿名 token，裸 HEAD 回 403 属正常（reachable=True 即网络可达）。
+    {"name": "xueqiu.com", "url": "https://xueqiu.com"},
+    {"name": "stock.xueqiu.com", "url": "https://stock.xueqiu.com"},
 ]
 
 _PRIVATE_NETS = [

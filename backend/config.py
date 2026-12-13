@@ -63,6 +63,9 @@ class Settings:
     # 数据源
     JOINQUANT_USER: str = os.getenv("JOINQUANT_USER", "")
     JOINQUANT_PASSWORD: str = os.getenv("JOINQUANT_PASSWORD", "")
+    # 雪球降级源的可选凭证：留空用首页下发的匿名 token；匿名 token 被风控时
+    # 由使用者在部署侧带一个自己的 xq_a_token（只读这个环境变量，不改 .env）
+    XUEQIU_A_TOKEN: str = os.getenv("XUEQIU_A_TOKEN", "")
 
     # 评分阈值走 system_config 表（原 DEFAULT_BUY/SELL_THRESHOLD 常量从未被读取，已删）
 

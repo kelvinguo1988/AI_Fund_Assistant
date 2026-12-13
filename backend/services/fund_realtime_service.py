@@ -83,6 +83,10 @@ TENCENT_SOURCE = "tencent"
 # 独立熔断键：与共享 TENCENT_SOURCE 隔离——扫描批次失败若熔断共享源
 # 会连累全池 ETF/个股估值（2026-09-02 级联故障教训）。
 TX_ALL_SOURCE = "tencent_etf_full"
+# 雪球（2026-12-13）：ETF 快照降级链的末级，只按代码补少量 ETF。
+# 冷却状态在 backend.data_sources.xueqiu_source 里（它自己管），这里只是来源标记。
+XQ_SOURCE = "xueqiu_etf"
+XQ_MAX_CODES = 50            # 超过这个数不接雪球（一个批量请求的上限）
 
 TENCENT_URL = "http://qt.gtimg.cn/q={codes}"
 
@@ -810,7 +814,14 @@ class FundRealtimeService:
             full = await self._get_etf_spot_tencent_full()
             if full:
                 return full
-        # 两条链路都不可用（或全链路覆盖不足）→ 诚实返回 None，
+        # 腾讯两条链路都不通 → 末级雪球：只按代码补少量 ETF。
+        # 全市场扫描（codes=None）不接雪球：那要几十个请求，风险与收益不对等，
+        # 仍按下面的口径诚实返回 None。
+        if codes and len(codes) <= XQ_MAX_CODES:
+            spot = await self._get_etf_spot_xueqiu(codes, now)
+            if spot:
+                return spot
+        # 全部不可用（或全链路覆盖不足）→ 诚实返回 None，
         # 由调用方出"快照不可用"提示，不做半张快照冒充全市场
         return None
 
@@ -843,6 +854,51 @@ class FundRealtimeService:
         self._mark_spot_entries("etf", spot.keys(), now)
         logger.info(f"ETF 实时行情(腾讯按需): {len(spot)}/{len(codes)} 只")
         return spot
+
+    async def _get_etf_spot_xueqiu(
+        self, codes: list[str], now: float
+    ) -> Optional[dict[str, dict]]:
+        """雪球按需报价（降级链末级，2026-12-13）：东财、腾讯都不通时才用
+
+        一个批量请求（≤50 只）。雪球批量行情没有 IOPV / 折溢价 / 量比，这几个
+        字段留空，相关提示自动跳过。失败由 xueqiu_source 记 error_logs 并冷却
+        600s，这里只返回 None，不碰东财 / 腾讯的熔断器。
+        """
+        from backend.data_sources import xueqiu_source
+
+        if not codes or not xueqiu_source.available():
+            return None
+        try:
+            quotes = await xueqiu_source.get_quotes(codes)
+        except Exception:
+            return None
+        want = set(codes)
+        spot = {
+            c: {
+                "name": q.get("name") or "",
+                "price": q.get("price"),
+                "pct": q.get("pct"),
+                "time": q.get("time") or "",
+                "date": q.get("date") or "",
+                "iopv": None,
+                "premium_discount": None,
+                "turnover_rate": q.get("turnover_rate"),
+                "volume_ratio": None,
+                "main_inflow_pct": None,
+                "amount": q.get("amount"),
+                "source": XQ_SOURCE,
+            }
+            for c, q in quotes.items() if c in want
+        }
+        if not spot:
+            return None
+        base = FundRealtimeService._etf_spot_cache or {}
+        base.update(spot)
+        FundRealtimeService._etf_spot_cache = base
+        # 只续期补缺项，不动全量快照时间戳（与腾讯按需同口径）
+        self._mark_spot_entries("etf", spot.keys(), now)
+        logger.info(f"ETF 实时行情(雪球): {len(spot)}/{len(codes)} 只")
+        return base
 
     async def _get_etf_spot_tencent_full(self) -> Optional[dict[str, dict]]:
         """腾讯全市场 ETF 快照（2026-10-19 根因修复）→ 与 _get_etf_spot 同 schema
