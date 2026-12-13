@@ -44,6 +44,7 @@ import {
   AccountBalance as PositionsIcon,
   AutoAwesome as WorkbenchIcon,
   CalendarMonth as WeeklyIcon,
+  CandlestickChart as VolumeIcon,
 } from '@mui/icons-material';
 import { useAppStore } from './store';
 import AIChatWidget from './components/AIChatWidget';
@@ -65,6 +66,7 @@ const FundDetailPage = lazy(() => import('./pages/FundDetailPage'));
 const SignalBacktest = lazy(() => import('./pages/SignalBacktest'));
 const ReviewPage = lazy(() => import('./pages/ReviewPage'));
 const ETFScanPage = lazy(() => import('./pages/ETFScanPage'));
+const EtfVolumePage = lazy(() => import('./pages/EtfVolumePage'));
 const PositionsPage = lazy(() => import('./pages/PositionsPage'));
 const WeeklyReportPage = lazy(() => import('./pages/WeeklyReportPage'));
 const AiWorkbench = lazy(() => import('./pages/AiWorkbench'));
@@ -147,6 +149,7 @@ const NAV_ITEMS = [
   { key: 'history', label: '历史报告', icon: <HistoryIcon />, path: '/history' },
   { key: 'backtest', label: '信号回测', icon: <BacktestIcon />, path: '/backtest' },
   { key: 'etf-scan', label: 'ETF 扫描', icon: <ScanIcon />, path: '/etf-scan' },
+  { key: 'etf-volume', label: 'ETF 量能', icon: <VolumeIcon />, path: '/etf-volume' },
   { key: 'review', label: '投资复盘', icon: <ReviewIcon />, path: '/review' },
   { key: 'weekly-report', label: '周度复盘', icon: <WeeklyIcon />, path: '/weekly-report' },
   { key: 'positions', label: '我的持仓', icon: <PositionsIcon />, path: '/positions' },
@@ -313,6 +316,7 @@ const AppLayout: React.FC = () => {
           <Route path="/review" element={<ReviewPage />} />
           <Route path="/weekly-report" element={<WeeklyReportPage />} />
           <Route path="/etf-scan" element={<ETFScanPage />} />
+          <Route path="/etf-volume" element={<EtfVolumePage />} />
           <Route path="/positions" element={<PositionsPage />} />
           <Route path="/ai-workbench" element={<AiWorkbench />} />
           <Route path="/system" element={<SystemPage />} />

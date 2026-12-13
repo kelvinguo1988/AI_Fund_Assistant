@@ -334,6 +334,14 @@ class TaskScheduler:
                 logger.info(f"调度任务完成: schedule_id={schedule_id}")
                 return
 
+            # 宽基 ETF 量能（交易日 14:00）：与简报同口径——不跑全量分析，
+            # 失败静默（仅埋点），不触发 _run_task 的整任务重试
+            if sched and sched.task_type == "etf_volume_brief":
+                async with async_session_factory() as session:
+                    await self._run_etf_volume_brief(session, sched)
+                logger.info(f"调度任务完成: schedule_id={schedule_id}")
+                return
+
             # ── 分析段（独立会话，显式持锁而非依赖 run_analysis 内部加锁）──
             lock = await self._acquire_run_lock(schedule_id)
             if lock is None:
@@ -495,6 +503,35 @@ class TaskScheduler:
             msg = f"AI 每日简报推送异常 schedule_id={sched.id}: {type(e).__name__}: {str(e)[:200]}"
             logger.warning(msg, exc_info=True)
             log_source_failure(module=f"scheduler.ai_daily_brief.push.{sched.id}",
+                               message=msg, category="push")
+
+    async def _run_etf_volume_brief(self, session, sched: Schedule) -> None:
+        """宽基 ETF 量能：算一次（行情 + 日线基准）并推飞书。
+
+        全程静默失败（日志 + error_logs 埋点），不上抛：重试只会再打一轮
+        行情源，对推送失败也没有补救意义。没取到行情时服务层不推空卡片，
+        这里把原因记下来，方便在系统页看到「今天为什么没收到」。
+        """
+        from backend.services.error_log_service import log_source_failure
+
+        if not sched.channel_id:
+            logger.info(f"ETF 量能任务未配置推送渠道 schedule_id={sched.id}（跳过）")
+            return
+        try:
+            from backend.services.etf_volume_service import run_snapshot
+            # 定时任务只推给它自己配置的渠道，不回落到「第一个启用的飞书渠道」
+            out = await run_snapshot(session, push=True, channel_id=sched.channel_id,
+                                     allow_default_channel=False)
+        except Exception as e:
+            msg = f"ETF 量能任务失败 schedule_id={sched.id}: {type(e).__name__}: {str(e)[:200]}"
+            logger.warning(msg)
+            log_source_failure(module=f"scheduler.etf_volume_brief.{sched.id}",
+                               message=msg, category="other")
+            return
+        if out.get("pushed") is not True:
+            msg = f"ETF 量能任务未推送 schedule_id={sched.id}: {out.get('push_skipped') or '原因未知'}"
+            logger.warning(msg)
+            log_source_failure(module=f"scheduler.etf_volume_brief.push.{sched.id}",
                                message=msg, category="push")
 
     async def register_auto_backtest_now(self) -> None:

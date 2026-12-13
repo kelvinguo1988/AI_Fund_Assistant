@@ -86,6 +86,21 @@ def _collect_cooldowns(now: float) -> list[dict[str, Any]]:
         if item:
             out.append(item)
 
+    # 雪球降级源（ETF 快照末级 / 宽基 ETF 量能的日线）：失败后静默 600s。
+    # 它按 time.monotonic() 计时，套不了上面的 _cooldown（time.time 口径）
+    from backend.data_sources import xueqiu_source
+    left, note = xueqiu_source.cooldown()
+    if left > 0:
+        out.append({"name": "xueqiu.api", "remaining_seconds": round(left, 1),
+                    "note": note or "请求失败后静默"})
+
+    # 宽基 ETF 量能：东财日线失败后静默 1 小时，期间日线基准直接走雪球
+    from backend.services import etf_volume_service
+    item = _cooldown("etf_volume.eastmoney_kline", etf_volume_service._em_kline_fail_until, now,
+                     "东财日线失败后静默，日线基准改走雪球")
+    if item:
+        out.append(item)
+
     # 注意用属性访问：`from x import name` 绑定的是导入瞬间的值，模块内
     # global 重新赋值后就读不到了
     item = _cooldown("managers.fund_manager_em",

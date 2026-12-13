@@ -200,7 +200,7 @@ export interface PushChannelOut {
 }
 
 /* ── 调度计划 ────────────────────────────────────────────────────── */
-export type ScheduleTaskType = 'analysis_push' | 'ai_daily_brief';
+export type ScheduleTaskType = 'analysis_push' | 'ai_daily_brief' | 'etf_volume_brief';
 
 export interface ScheduleCreate {
   name: string;

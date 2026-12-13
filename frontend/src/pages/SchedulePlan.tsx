@@ -35,6 +35,20 @@ import ConfirmDialog from '../components/ConfirmDialog';
 const TASK_TYPE_LABELS: Record<ScheduleTaskType, string> = {
   analysis_push: '分析推送',
   ai_daily_brief: 'AI 每日简报',
+  etf_volume_brief: 'ETF 量能推送',
+};
+
+const TASK_TYPE_STYLE: Record<ScheduleTaskType, { color: 'default' | 'secondary' | 'warning'; filled: boolean }> = {
+  analysis_push: { color: 'default', filled: false },
+  ai_daily_brief: { color: 'secondary', filled: true },
+  etf_volume_brief: { color: 'warning', filled: true },
+};
+
+const TASK_TYPE_HINTS: Record<ScheduleTaskType, string> = {
+  analysis_push: '分析推送：全量多因子分析 + 按报告配置推送',
+  ai_daily_brief: 'AI 每日简报：不跑全量分析，Agent 解读信号概况/调仓摘要/市场环境生成简报并推送（需已配置 AI Key；失败静默）',
+  etf_volume_brief: 'ETF 量能推送：交易日 14:00 把监控清单里宽基 ETF 的成交额与量能倍数推到飞书'
+    + '（清单和阈值在「ETF 量能」页维护；不跑全量分析，失败静默）',
 };
 
 const SchedulePlan: React.FC = () => {
@@ -157,8 +171,9 @@ const SchedulePlan: React.FC = () => {
               <TableRow key={s.id} hover>
                 <TableCell>{s.name}</TableCell>
                 <TableCell>
-                  <Chip size="small" variant={s.task_type === 'ai_daily_brief' ? 'filled' : 'outlined'}
-                    color={s.task_type === 'ai_daily_brief' ? 'secondary' : 'default'}
+                  <Chip size="small"
+                    variant={(TASK_TYPE_STYLE[s.task_type as ScheduleTaskType] || TASK_TYPE_STYLE.analysis_push).filled ? 'filled' : 'outlined'}
+                    color={(TASK_TYPE_STYLE[s.task_type as ScheduleTaskType] || TASK_TYPE_STYLE.analysis_push).color}
                     label={TASK_TYPE_LABELS[s.task_type as ScheduleTaskType] || s.task_type} />
                 </TableCell>
                 <TableCell><Chip label={s.time_point || '-'} size="small" /></TableCell>
@@ -184,9 +199,7 @@ const SchedulePlan: React.FC = () => {
         <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 2, pt: 2 }}>
           <TextField label="调度名称" value={formName} onChange={(e) => setFormName(e.target.value)} />
           <TextField label="任务类型" value={formTaskType} onChange={(e) => setFormTaskType(e.target.value as ScheduleTaskType)} select
-            helperText={formTaskType === 'ai_daily_brief'
-              ? 'AI 每日简报：不跑全量分析，Agent 解读信号概况/调仓摘要/市场环境生成简报并推送（需已配置 AI Key；失败静默）'
-              : '分析推送：全量多因子分析 + 按报告配置推送'}
+            helperText={TASK_TYPE_HINTS[formTaskType]}
           >
             {(Object.keys(TASK_TYPE_LABELS) as ScheduleTaskType[]).map((k) => (
               <MenuItem key={k} value={k}>{TASK_TYPE_LABELS[k]}</MenuItem>

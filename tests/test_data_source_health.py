@@ -49,6 +49,35 @@ class TestCooldowns:
         FundRealtimeService._source_fail_until["tencent"] = time.time() - 1
         assert "realtime.tencent" not in _cooldown_names(collect_health())
 
+    def test_xueqiu_cooldown_reported_with_reason(self):
+        """雪球降级源（ETF 快照末级 / 量能日线）失败后静默 600s，面板上要能看到还剩多久"""
+        from backend.data_sources import xueqiu_source as xq
+
+        xq._fail_until = time.monotonic() + 600
+        xq._fail_note = "XueqiuError: HTTP 403"
+        try:
+            h = collect_health()
+        finally:
+            xq.reset_state()
+        item = next(c for c in h["cooldowns"] if c["name"] == "xueqiu.api")
+        assert 590 < item["remaining_seconds"] <= 600 and "HTTP 403" in item["note"]
+        assert h["summary"]["cooldown_count"] == len(h["cooldowns"])
+
+    def test_no_xueqiu_cooldown_when_healthy(self):
+        assert "xueqiu.api" not in _cooldown_names(collect_health())
+
+    def test_eastmoney_kline_silence_reported(self):
+        """量能监控的东财日线失败后静默 1 小时：面板上要解释为什么日线走了雪球"""
+        from backend.services import etf_volume_service as v
+
+        v._em_kline_fail_until = time.time() + 3600
+        try:
+            h = collect_health()
+        finally:
+            v._em_kline_fail_until = 0.0
+        item = next(c for c in h["cooldowns"] if c["name"] == "etf_volume.eastmoney_kline")
+        assert 3590 < item["remaining_seconds"] <= 3600 and "雪球" in item["note"]
+
     def test_manager_failure_reflects_live_module_attr(self):
         """经理表失败冷却靠模块属性读取：改成 from ... import 会冻结导入值而漏报"""
         fund_manager_service._last_fail_time = time.time()
