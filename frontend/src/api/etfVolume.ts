@@ -24,8 +24,12 @@ export interface EtfVolumeConfig {
   high_x: number;
   /** 折算倍数 ≤ 它 → 缩量 */
   low_x: number;
-  /** 折算倍数 ≥ 它 → 异常放量（卡片顶部醒目标红，默认 3.0） */
+  /** 折算倍数 ≥ 它 → 温和放量/关注（默认 3.0） */
   surge_x: number;
+  /** 折算倍数 ≥ 它 → 明显异动（疑似国家队，默认 5.0） */
+  notable_x: number;
+  /** 折算倍数 ≥ 它 → 极端放量（牛熊转折候选，默认 8.0） */
+  extreme_x: number;
   default_watchlist: EtfVolumeWatchItem[];
   max_watchlist: number;
 }
@@ -132,7 +136,7 @@ export const etfVolumeApi = {
   getConfig: () =>
     apiClient.get<ApiResponse<EtfVolumeConfig>>(`${BASE}/config`).then((r) => r.data),
 
-  updateConfig: (changes: { watchlist?: EtfVolumeWatchItem[]; high_x?: number; low_x?: number; surge_x?: number }) =>
+  updateConfig: (changes: { watchlist?: EtfVolumeWatchItem[]; high_x?: number; low_x?: number; surge_x?: number; notable_x?: number; extreme_x?: number }) =>
     apiClient.put<ApiResponse<EtfVolumeConfig>>(`${BASE}/config`, changes).then((r) => r.data),
 
   resolve: (code: string) =>
