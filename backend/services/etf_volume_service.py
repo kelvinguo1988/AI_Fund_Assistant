@@ -54,11 +54,13 @@ DISCLAIMER = "量能只反映交易活跃度，不能区分交易主体，不代
 
 DEFAULT_HIGH_X = 1.5      # 折算倍数 ≥ → 放量
 DEFAULT_LOW_X = 0.6       # 折算倍数 ≤ → 缩量
+DEFAULT_SURGE_X = 3.0     # 折算倍数 ≥ → 异常放量（卡片顶部醒目标红，2026-12-13）
 MAX_WATCHLIST = 40
 
 CFG_WATCHLIST = "etf_volume_watchlist"
 CFG_HIGH_X = "etf_volume_high_x"
 CFG_LOW_X = "etf_volume_low_x"
+CFG_SURGE_X = "etf_volume_surge_x"     # 异常放量阈值，达到即醒目标红（2026-12-13）
 
 GROUPS = ["沪深300", "中证500", "中证1000", "上证50", "创业板", "科创50"]
 DEFAULT_WATCHLIST = [
@@ -229,7 +231,7 @@ async def get_config(db) -> dict:
     from backend.models.system_config import SystemConfig
 
     rows = (await db.execute(select(SystemConfig).where(
-        SystemConfig.config_key.in_([CFG_WATCHLIST, CFG_HIGH_X, CFG_LOW_X])
+        SystemConfig.config_key.in_([CFG_WATCHLIST, CFG_HIGH_X, CFG_LOW_X, CFG_SURGE_X])
     ))).scalars().all()
     kv = {r.config_key: (r.config_value or "") for r in rows}
     watch = DEFAULT_WATCHLIST
@@ -242,6 +244,7 @@ async def get_config(db) -> dict:
         "watchlist": copy.deepcopy(watch),
         "high_x": _threshold(kv.get(CFG_HIGH_X), DEFAULT_HIGH_X),
         "low_x": _threshold(kv.get(CFG_LOW_X), DEFAULT_LOW_X),
+        "surge_x": _threshold(kv.get(CFG_SURGE_X), DEFAULT_SURGE_X),
         "default_watchlist": copy.deepcopy(DEFAULT_WATCHLIST),
         "max_watchlist": MAX_WATCHLIST,
     }
@@ -260,11 +263,11 @@ async def save_config(db, changes: dict) -> dict:
     if "watchlist" in changes:
         updates[CFG_WATCHLIST] = json.dumps(
             _norm_watch(changes["watchlist"]), ensure_ascii=False)
-    for key, field in ((CFG_HIGH_X, "high_x"), (CFG_LOW_X, "low_x")):
+    for key, field in ((CFG_HIGH_X, "high_x"), (CFG_LOW_X, "low_x"), (CFG_SURGE_X, "surge_x")):
         if field in changes:
             v = changes[field]
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 10:
-                raise ValueError(f"{field} 必须是 0~10 之间的数字")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 20:
+                raise ValueError(f"{field} 必须是 0~20 之间的数字")
             updates[key] = f"{float(v):g}"
     if not updates:
         return await get_config(db)
@@ -272,8 +275,11 @@ async def save_config(db, changes: dict) -> dict:
     cur = await get_config(db)
     hx = float(updates[CFG_HIGH_X]) if CFG_HIGH_X in updates else cur["high_x"]
     lx = float(updates[CFG_LOW_X]) if CFG_LOW_X in updates else cur["low_x"]
+    sq = float(updates[CFG_SURGE_X]) if CFG_SURGE_X in updates else cur["surge_x"]
     if hx <= lx:
         raise ValueError("放量阈值必须大于缩量阈值")
+    if sq < hx:
+        raise ValueError("异常放量阈值必须 ≥ 放量阈值")
 
     rows = (await db.execute(
         select(SystemConfig).where(SystemConfig.config_key.in_(list(updates)))
@@ -556,7 +562,7 @@ def _agg(items: list, high_x: float, low_x: float) -> Optional[dict]:
 
 def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
                    high_x: float, low_x: float, quote_source: str, kline_source: str,
-                   history=None) -> dict:
+                   history=None, surge_x: float = DEFAULT_SURGE_X) -> dict:
     """纯函数：清单 + 行情 + 日线 → 一份量能快照（卡片和页面都从它渲染）"""
     sampled_date = sampled_at.date().isoformat()
     hist_days = _hist_days(history)
@@ -583,6 +589,7 @@ def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
             "price": row.get("price"), "pct": row.get("pct"), "amount": row["amount"],
             "share": share, "proj": proj, "base": base, "base_days": n,
             "mult": mult, "flag": _flag(mult, high_x, low_x),
+            "is_surge": mult is not None and mult >= surge_x,
         })
         items.append(item)
         dates[quote_date] = dates.get(quote_date, 0) + 1
@@ -602,7 +609,12 @@ def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
         "quote_date": quote_date,
         "is_live": live,
         "label": sampled_at.strftime("%H:%M") if live else f"{quote_date[5:]} 全天",
-        "high_x": high_x, "low_x": low_x,
+        "high_x": high_x, "low_x": low_x, "surge_x": surge_x,
+        "surge": sorted(
+            ({"code": i["code"], "name": i["name"], "mult": i["mult"]}
+             for i in items if i.get("is_surge")),
+            key=lambda x: -(x["mult"] or 0),
+        ),
         "quote_source": quote_source, "kline_source": kline_source,
         "share_range": [min(shares), max(shares)] if shares else None,
         "total": _agg(items, high_x, low_x),
@@ -662,6 +674,11 @@ def fmt_pct(v) -> str:
 
 
 def build_title(snap: dict) -> str:
+    surge = snap.get("surge") or []
+    if surge:
+        # 异常放量：标题直接冒警，用户在消息列表就能看到，不用点开
+        return (f"🚨 宽基ETF异常放量 · {surge[0]['name']} {fmt_x(surge[0]['mult'])}"
+                f" · {snap['label']}")
     return f"📊 宽基ETF量能 · {snap['label']}"
 
 
@@ -679,6 +696,15 @@ def build_card(snap: dict) -> str:
     if total.get("mult") is not None:
         head += f"，为近 {BASE_DAYS} 个交易日均值的 {fmt_x(total['mult'])}"
     top = [head + "**"]
+
+    # 异常放量醒目标红（2026-12-13）：达到 surge_x 的标的单独置顶，加粗标红
+    surge = snap.get("surge") or []
+    if surge:
+        sx = snap.get("surge_x", DEFAULT_SURGE_X)
+        parts = "、".join(f"<font color='red'>**{i['name']} {fmt_x(i['mult'])}**</font>"
+                         for i in surge[:6])
+        more = f" 等 {len(surge)} 只" if len(surge) > 6 else ""
+        top.append(f"🚨 **异常放量（≥{sx:g}x）**：{parts}{more} —— 明显高于近 {BASE_DAYS} 日均量，值得留意")
 
     high = sorted((i for i in items if i["flag"] == "high"),
                   key=lambda i: -(i["mult"] or 0))
@@ -804,7 +830,7 @@ async def run_snapshot(db, *, push: bool = False, channel_id=None,
             rows, quote_source = await fetch_quotes(codes, at)
             daily, kline_source = await fetch_daily([c for c in codes if c in rows], at.date())
             snap = build_snapshot(watch, rows, daily, at, cfg["high_x"], cfg["low_x"],
-                                  quote_source, kline_source, history)
+                                  quote_source, kline_source, history, cfg["surge_x"])
             snap["card"] = build_card(snap)
             snap["title"] = build_title(snap)
             if not any(i["status"] == "ok" for i in snap["items"]):

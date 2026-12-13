@@ -823,3 +823,75 @@ class TestResolveCode:
         out = await v.resolve_code("159915")
         assert out == {"code": "159915", "name": "创业板ETF易方达", "group": "创业板",
                        "price": 2.2, "pct": 1.2, "amount": 5.0, "is_etf": None, "source": "雪球"}
+
+
+class TestSurgeAlert:
+    """异常放量醒目标红（2026-12-13）
+
+    需求：每日 14:00 固定推完整卡片，同时达到 surge_x（默认 3x）的标的
+    要在标题和卡片顶部醒目标红，用户不点开也能看到。
+    """
+
+    def test_surge_detected_at_threshold(self):
+        # 512100 是 2.00x，surge_x=2.0 时应命中
+        snap = _snap(surge_x=2.0)
+        codes = [s["code"] for s in snap["surge"]]
+        assert "512100" in codes
+
+    def test_no_surge_when_below(self):
+        # 默认 surge_x=3.0，2.00x 不算异常放量
+        snap = _snap(surge_x=3.0)
+        assert snap["surge"] == []
+
+    def test_item_is_surge_flag(self):
+        snap = _snap(surge_x=2.0)
+        assert _item(snap, "512100")["is_surge"] is True
+        assert _item(snap, "510300")["is_surge"] is False
+
+    def test_title_alarms_on_surge(self):
+        snap = _snap(surge_x=2.0)
+        title = v.build_title(snap)
+        assert "🚨" in title and "512100" not in title or "异常放量" in title
+        assert "异常放量" in title
+
+    def test_title_normal_without_surge(self):
+        snap = _snap(surge_x=3.0)
+        assert "🚨" not in v.build_title(snap)
+
+    def test_card_highlights_surge(self):
+        snap = _snap(surge_x=2.0)
+        card = v.build_card(snap)
+        assert "异常放量" in card
+        assert "color='red'" in card               # 标红
+        # 异常放量块在逐只明细之前（置顶）
+        assert card.index("异常放量") < card.index("逐只")
+
+    def test_card_no_surge_block_when_normal(self):
+        snap = _snap(surge_x=3.0)
+        assert "异常放量" not in v.build_card(snap)
+
+    def test_surge_sorted_by_mult_desc(self):
+        # 两只都超阈：512100=2.0x、构造一只更快的
+        rows = dict(_rows())
+        rows["510300"] = _row(0.701 * 200)   # 折算 200 亿 / 基准 50 = 4.0x
+        snap = _snap(rows=rows, surge_x=2.0)
+        mults = [s["mult"] for s in snap["surge"]]
+        assert mults == sorted(mults, reverse=True)
+
+
+class TestSurgeConfig:
+    @pytest.mark.asyncio
+    async def test_default_surge_x(self, db_session):
+        cfg = await v.get_config(db_session)
+        assert cfg["surge_x"] == v.DEFAULT_SURGE_X
+
+    @pytest.mark.asyncio
+    async def test_save_surge_x(self, db_session):
+        await v.save_config(db_session, {"surge_x": 2.5})
+        cfg = await v.get_config(db_session)
+        assert cfg["surge_x"] == 2.5
+
+    @pytest.mark.asyncio
+    async def test_surge_must_be_ge_high(self, db_session):
+        with pytest.raises(ValueError, match="异常放量阈值必须"):
+            await v.save_config(db_session, {"high_x": 2.0, "surge_x": 1.5})

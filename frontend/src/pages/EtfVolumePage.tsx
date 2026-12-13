@@ -85,7 +85,7 @@ const EtfVolumePage: React.FC = () => {
   const [adding, setAdding] = useState(false);
   const [creating, setCreating] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [drafts, setDrafts] = useState({ high_x: '', low_x: '' });
+  const [drafts, setDrafts] = useState({ high_x: '', low_x: '', surge_x: '' });
   const [snack, setSnack] = useState<Snack>({ open: false, message: '', severity: 'success' });
 
   const show = (message: string, severity: Snack['severity'] = 'success') => setSnack({ open: true, message, severity });
@@ -118,7 +118,7 @@ const EtfVolumePage: React.FC = () => {
 
   // 阈值输入框的草稿跟着已保存的值走（保存成功 / 失败回滚后都回到服务端的值）
   useEffect(() => {
-    if (cfg) setDrafts({ high_x: String(cfg.high_x), low_x: String(cfg.low_x) });
+    if (cfg) setDrafts({ high_x: String(cfg.high_x), low_x: String(cfg.low_x), surge_x: String(cfg.surge_x) });
   }, [cfg]);
 
   const feishuChannels = useMemo(
@@ -206,14 +206,14 @@ const EtfVolumePage: React.FC = () => {
     }
   };
 
-  const saveThreshold = async (field: 'high_x' | 'low_x') => {
+  const saveThreshold = async (field: 'high_x' | 'low_x' | 'surge_x') => {
     const prev = cfg;
     if (!prev) return;
     const raw = drafts[field].trim();
     const value = Number(raw);
     const valid = raw !== '' && Number.isFinite(value) && value > 0 && value <= 10;
     if (!valid || value === prev[field]) {
-      setDrafts({ high_x: String(prev.high_x), low_x: String(prev.low_x) }); // 不合法或没变：回到已保存的值
+      setDrafts({ high_x: String(prev.high_x), low_x: String(prev.low_x), surge_x: String(prev.surge_x) }); // 不合法或没变：回到已保存的值
       if (!valid) show('阈值必须是 0~10 之间的数字', 'error');
       return;
     }
@@ -494,8 +494,14 @@ const EtfVolumePage: React.FC = () => {
               onChange={(e) => setDrafts((d) => ({ ...d, low_x: e.target.value }))}
               onBlur={() => void saveThreshold('low_x')}
             />
+            <TextField
+              size="small" type="number" label="异常放量 ≥" sx={{ width: 130 }} value={drafts.surge_x}
+              onChange={(e) => setDrafts((d) => ({ ...d, surge_x: e.target.value }))}
+              onBlur={() => void saveThreshold('surge_x')}
+            />
             <Typography variant="body2" color="text.secondary">
-              倍数 ≥ 放量阈值标「放量」，≤ 缩量阈值标「缩量」；卡片把这两类放在最前面。
+              倍数 ≥ 放量阈值标「放量」，≤ 缩量阈值标「缩量」；达到「异常放量」阈值的标的会在卡片顶部
+              <b>标红置顶</b>，消息标题也会显示 🚨。
             </Typography>
           </Stack>
           <Box sx={{ mt: 2.5, p: 1.5, bgcolor: 'background.default', borderRadius: 1 }}>
