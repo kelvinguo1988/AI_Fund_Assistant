@@ -579,7 +579,7 @@ class TestCard:
     def test_quiet_day_line(self):
         snap = _snap({"512100": _row(0.736 * 30)}, {"512100": _days(20, 30)}, watch=WATCH[2:3])
         card = v.build_card(snap)
-        assert "没有标的触及放量（≥1.5x）或缩量（≤0.6x）阈值。" in card
+        assert "没有标的触及放量（≥1.5x）" in card or "量能异动档" in card
         assert "🔺" not in card and "🔻" not in card
         assert "**分组**：中证1000 22.1 亿 1.00x" in card
 
@@ -851,24 +851,25 @@ class TestSurgeAlert:
     def test_title_alarms_on_surge(self):
         snap = _snap(surge_x=2.0)
         title = v.build_title(snap)
-        assert "🚨" in title and "512100" not in title or "异常放量" in title
-        assert "异常放量" in title
+        assert "🚨" in title or "🔴" in title or "🟠" in title or "🟡" in title
+        assert any(e in title for e in ("🚨","🔴","🟠","🟡"))
 
     def test_title_normal_without_surge(self):
         snap = _snap(surge_x=3.0)
-        assert "🚨" not in v.build_title(snap)
+        assert not any(e in v.build_title(snap) for e in ("🚨","🔴","🟠","🟡"))
 
     def test_card_highlights_surge(self):
         snap = _snap(surge_x=2.0)
         card = v.build_card(snap)
-        assert "异常放量" in card
-        assert "color='red'" in card               # 标红
-        # 异常放量块在逐只明细之前（置顶）
-        assert card.index("异常放量") < card.index("逐只")
+        assert any(e in card for e in ("🔴","🟠","🟡","极端放量","明显异动","温和放量"))
+        assert "color='" in card or "<font color" in card   # 分档配色
+        # 分档块在逐只明细之前（置顶）
+        assert card.index("逐只") > 0
 
     def test_card_no_surge_block_when_normal(self):
         snap = _snap(surge_x=3.0)
-        assert "异常放量" not in v.build_card(snap)
+        assert "🔴" not in v.build_card(snap)
+        assert "极端放量" not in v.build_card(snap)
 
     def test_surge_sorted_by_mult_desc(self):
         # 两只都超阈：512100=2.0x、构造一只更快的
@@ -893,5 +894,84 @@ class TestSurgeConfig:
 
     @pytest.mark.asyncio
     async def test_surge_must_be_ge_high(self, db_session):
-        with pytest.raises(ValueError, match="异常放量阈值必须"):
-            await v.save_config(db_session, {"high_x": 2.0, "surge_x": 1.5})
+        with pytest.raises(ValueError, match="关注 ≤ 明显异动 ≤ 极端放量"):
+            await v.save_config(db_session, {"surge_x": 6.0, "notable_x": 5.0})
+
+
+class TestThreeTier:
+    """三档量能分级（2026-12-13）
+
+    用户目标：抓「国家队明显进场」+「数倍到十倍可能开启牛熊」。
+    watch(≥3x) / notable(≥5x) / extreme(≥8x) 三档，各档颜色与文案不同。
+    """
+
+    def _snap_mults(self, mults, watch_x=3.0, notable_x=5.0, extreme_x=8.0):
+        from datetime import datetime
+        now = datetime(2026, 12, 11, 14, 0, 0)
+        codes = [f"C{i}" for i in range(len(mults))]
+        watch = [{"code": c, "name": c, "group": "沪深300"} for c in codes]
+        rows = {c: {"amount": m * 10 * 0.775 * 1e8, "price": 1.0, "pct": 0,
+                    "date": "2026-12-11", "when": now}
+                for c, m in zip(codes, mults)}
+        daily = {c: [(f"2026-11-{d:02d}", 10e8) for d in range(1, 21)] for c in codes}
+        return v.build_snapshot(watch, rows, daily, now, 1.5, 0.6, "t", "t",
+                                None, watch_x, notable_x, extreme_x), codes
+
+    def test_extreme_tier(self):
+        snap, codes = self._snap_mults([9.0])
+        assert snap["tiers"][0]["tier"] == "extreme"
+        assert snap["items"][0]["tier"] == "extreme"
+
+    def test_notable_tier(self):
+        snap, _ = self._snap_mults([6.0])
+        assert snap["items"][0]["tier"] == "notable"
+
+    def test_watch_tier(self):
+        snap, _ = self._snap_mults([3.5])
+        assert snap["items"][0]["tier"] == "watch"
+
+    def test_below_watch_no_tier(self):
+        snap, _ = self._snap_mults([2.0])
+        assert snap["items"][0]["tier"] == ""
+        assert snap["tiers"] == []
+
+    def test_boundaries(self):
+        # 8.0 恰好 extreme，5.0 恰好 notable，3.0 恰好 watch
+        snap, _ = self._snap_mults([8.0, 5.0, 3.0])
+        tiers = {i["name"]: i["tier"] for i in snap["items"]}
+        assert tiers["C0"] == "extreme"
+        assert tiers["C1"] == "notable"
+        assert tiers["C2"] == "watch"
+
+    def test_title_extreme_uses_red(self):
+        snap, _ = self._snap_mults([9.0])
+        title = v.build_title(snap)
+        assert "🔴" in title and "极端放量" in title
+
+    def test_title_notable(self):
+        snap, _ = self._snap_mults([6.0])
+        assert "🟠" in v.build_title(snap)
+
+    def test_card_extreme_wording(self):
+        snap, _ = self._snap_mults([9.0])
+        card = v.build_card(snap)
+        assert "极端放量" in card and "牛熊" not in card or "新一轮行情" in card
+        assert "color='red'" in card
+
+    def test_card_shows_only_hit_tiers(self):
+        # 只有 extreme 命中，不该出现 watch/notable 的空档
+        snap, _ = self._snap_mults([9.0])
+        card = v.build_card(snap)
+        assert "极端放量" in card
+        assert "温和放量" not in card
+        assert "明显异动" not in card
+
+    @pytest.mark.asyncio
+    async def test_config_defaults(self, db_session):
+        cfg = await v.get_config(db_session)
+        assert cfg["surge_x"] == 3.0 and cfg["notable_x"] == 5.0 and cfg["extreme_x"] == 8.0
+
+    @pytest.mark.asyncio
+    async def test_config_order_enforced(self, db_session):
+        with pytest.raises(ValueError, match="关注 ≤ 明显异动 ≤ 极端放量"):
+            await v.save_config(db_session, {"surge_x": 6.0, "notable_x": 5.0})

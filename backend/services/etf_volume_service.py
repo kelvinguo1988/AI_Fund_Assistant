@@ -54,13 +54,24 @@ DISCLAIMER = "量能只反映交易活跃度，不能区分交易主体，不代
 
 DEFAULT_HIGH_X = 1.5      # 折算倍数 ≥ → 放量
 DEFAULT_LOW_X = 0.6       # 折算倍数 ≤ → 缩量
-DEFAULT_SURGE_X = 3.0     # 折算倍数 ≥ → 异常放量（卡片顶部醒目标红，2026-12-13）
+DEFAULT_SURGE_X = 3.0     # 折算倍数 ≥ → 第一档「关注」（2026-12-13）
+# 三档分级（2026-12-13 用户需求：抓国家队进场 + 数倍到十倍的牛熊转折信号）
+#   ≥ watch_x     → 🟡 关注（3x，温和放量）
+#   ≥ notable_x   → 🟠 明显异动（5x，疑似国家队/大资金进场）
+#   ≥ extreme_x   → 🔴 极端放量（8x+，可能开启一轮牛熊，最醒目）
+DEFAULT_NOTABLE_X = 5.0
+DEFAULT_EXTREME_X = 8.0
+TIER_ORDER = {"": 0, "watch": 1, "notable": 2, "extreme": 3}
+TIER_LABEL = {"watch": "关注", "notable": "明显异动", "extreme": "极端放量"}
+TIER_EMOJI = {"watch": "🟡", "notable": "🟠", "extreme": "🔴"}
 MAX_WATCHLIST = 40
 
 CFG_WATCHLIST = "etf_volume_watchlist"
 CFG_HIGH_X = "etf_volume_high_x"
 CFG_LOW_X = "etf_volume_low_x"
-CFG_SURGE_X = "etf_volume_surge_x"     # 异常放量阈值，达到即醒目标红（2026-12-13）
+CFG_SURGE_X = "etf_volume_surge_x"     # 关注阈值（原异常放量，2026-12-13）
+CFG_NOTABLE_X = "etf_volume_notable_x"   # 明显异动阈值（5x）
+CFG_EXTREME_X = "etf_volume_extreme_x"   # 极端放量阈值（8x）
 
 GROUPS = ["沪深300", "中证500", "中证1000", "上证50", "创业板", "科创50"]
 DEFAULT_WATCHLIST = [
@@ -231,7 +242,8 @@ async def get_config(db) -> dict:
     from backend.models.system_config import SystemConfig
 
     rows = (await db.execute(select(SystemConfig).where(
-        SystemConfig.config_key.in_([CFG_WATCHLIST, CFG_HIGH_X, CFG_LOW_X, CFG_SURGE_X])
+        SystemConfig.config_key.in_([CFG_WATCHLIST, CFG_HIGH_X, CFG_LOW_X,
+                                      CFG_SURGE_X, CFG_NOTABLE_X, CFG_EXTREME_X])
     ))).scalars().all()
     kv = {r.config_key: (r.config_value or "") for r in rows}
     watch = DEFAULT_WATCHLIST
@@ -245,6 +257,8 @@ async def get_config(db) -> dict:
         "high_x": _threshold(kv.get(CFG_HIGH_X), DEFAULT_HIGH_X),
         "low_x": _threshold(kv.get(CFG_LOW_X), DEFAULT_LOW_X),
         "surge_x": _threshold(kv.get(CFG_SURGE_X), DEFAULT_SURGE_X),
+        "notable_x": _threshold(kv.get(CFG_NOTABLE_X), DEFAULT_NOTABLE_X),
+        "extreme_x": _threshold(kv.get(CFG_EXTREME_X), DEFAULT_EXTREME_X),
         "default_watchlist": copy.deepcopy(DEFAULT_WATCHLIST),
         "max_watchlist": MAX_WATCHLIST,
     }
@@ -263,11 +277,15 @@ async def save_config(db, changes: dict) -> dict:
     if "watchlist" in changes:
         updates[CFG_WATCHLIST] = json.dumps(
             _norm_watch(changes["watchlist"]), ensure_ascii=False)
-    for key, field in ((CFG_HIGH_X, "high_x"), (CFG_LOW_X, "low_x"), (CFG_SURGE_X, "surge_x")):
+    for key, field in ((CFG_HIGH_X, "high_x"), (CFG_LOW_X, "low_x"),
+                       (CFG_SURGE_X, "surge_x"), (CFG_NOTABLE_X, "notable_x"),
+                       (CFG_EXTREME_X, "extreme_x")):
         if field in changes:
             v = changes[field]
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 20:
-                raise ValueError(f"{field} 必须是 0~20 之间的数字")
+            # high/low 是涨跌二分类阈值 0~10；三档量能阈值可以更大（极端 8~10x）0~20
+            hi = 10 if field in ("high_x", "low_x") else 20
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= hi:
+                raise ValueError(f"{field} 必须是 0~{hi} 之间的数字")
             updates[key] = f"{float(v):g}"
     if not updates:
         return await get_config(db)
@@ -276,10 +294,12 @@ async def save_config(db, changes: dict) -> dict:
     hx = float(updates[CFG_HIGH_X]) if CFG_HIGH_X in updates else cur["high_x"]
     lx = float(updates[CFG_LOW_X]) if CFG_LOW_X in updates else cur["low_x"]
     sq = float(updates[CFG_SURGE_X]) if CFG_SURGE_X in updates else cur["surge_x"]
+    nb = float(updates[CFG_NOTABLE_X]) if CFG_NOTABLE_X in updates else cur["notable_x"]
+    ex = float(updates[CFG_EXTREME_X]) if CFG_EXTREME_X in updates else cur["extreme_x"]
     if hx <= lx:
         raise ValueError("放量阈值必须大于缩量阈值")
-    if sq < hx:
-        raise ValueError("异常放量阈值必须 ≥ 放量阈值")
+    if not (sq <= nb <= ex):
+        raise ValueError("阈值必须满足：关注 ≤ 明显异动 ≤ 极端放量")
 
     rows = (await db.execute(
         select(SystemConfig).where(SystemConfig.config_key.in_(list(updates)))
@@ -539,6 +559,23 @@ def _flag(mult, high_x: float, low_x: float) -> str:
     return "low" if mult <= low_x else ""
 
 
+def _tier(mult, watch_x: float, notable_x: float, extreme_x: float) -> str:
+    """量能分级（2026-12-13）：由强到弱 extreme / notable / watch / ''。
+
+    与 _flag 正交：_flag 只管放量/缩量的二分类（配色沿用），
+    _tier 是三档强度分级，用于「国家队进场 / 牛熊转折」这种强信号提醒。
+    """
+    if mult is None:
+        return ""
+    if mult >= extreme_x:
+        return "extreme"
+    if mult >= notable_x:
+        return "notable"
+    if mult >= watch_x:
+        return "watch"
+    return ""
+
+
 def _agg(items: list, high_x: float, low_x: float) -> Optional[dict]:
     """合计：成交额累加；倍数 = Σ折算全天 ÷ Σ基准（只计两者都有的标的）"""
     ok = [i for i in items if i["status"] == "ok" and i.get("amount") is not None]
@@ -562,7 +599,9 @@ def _agg(items: list, high_x: float, low_x: float) -> Optional[dict]:
 
 def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
                    high_x: float, low_x: float, quote_source: str, kline_source: str,
-                   history=None, surge_x: float = DEFAULT_SURGE_X) -> dict:
+                   history=None, surge_x: float = DEFAULT_SURGE_X,
+                   notable_x: float = DEFAULT_NOTABLE_X,
+                   extreme_x: float = DEFAULT_EXTREME_X) -> dict:
     """纯函数：清单 + 行情 + 日线 → 一份量能快照（卡片和页面都从它渲染）"""
     sampled_date = sampled_at.date().isoformat()
     hist_days = _hist_days(history)
@@ -589,6 +628,7 @@ def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
             "price": row.get("price"), "pct": row.get("pct"), "amount": row["amount"],
             "share": share, "proj": proj, "base": base, "base_days": n,
             "mult": mult, "flag": _flag(mult, high_x, low_x),
+            "tier": _tier(mult, surge_x, notable_x, extreme_x),
             "is_surge": mult is not None and mult >= surge_x,
         })
         items.append(item)
@@ -609,7 +649,14 @@ def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
         "quote_date": quote_date,
         "is_live": live,
         "label": sampled_at.strftime("%H:%M") if live else f"{quote_date[5:]} 全天",
-        "high_x": high_x, "low_x": low_x, "surge_x": surge_x,
+        "high_x": high_x, "low_x": low_x,
+        "surge_x": surge_x, "notable_x": notable_x, "extreme_x": extreme_x,
+        # 分级清单（按倍数降序），卡片据此分档呈现；surge 保留兼容=watch 及以上
+        "tiers": sorted(
+            ({"code": i["code"], "name": i["name"], "mult": i["mult"], "tier": i["tier"]}
+             for i in items if i.get("tier")),
+            key=lambda x: (-(x["mult"] or 0)),
+        ),
         "surge": sorted(
             ({"code": i["code"], "name": i["name"], "mult": i["mult"]}
              for i in items if i.get("is_surge")),
@@ -674,11 +721,16 @@ def fmt_pct(v) -> str:
 
 
 def build_title(snap: dict) -> str:
-    surge = snap.get("surge") or []
-    if surge:
-        # 异常放量：标题直接冒警，用户在消息列表就能看到，不用点开
-        return (f"🚨 宽基ETF异常放量 · {surge[0]['name']} {fmt_x(surge[0]['mult'])}"
-                f" · {snap['label']}")
+    tiers = snap.get("tiers") or []
+    if tiers:
+        top = tiers[0]  # 已按倍数降序
+        emoji = TIER_EMOJI.get(top["tier"], "🚨")
+        label = TIER_LABEL.get(top["tier"], "放量")
+        if top["tier"] == "extreme":
+            # 极端放量最醒目：用「或开启牛熊」措辞
+            return (f"🔴 宽基ETF极端放量 {top['name']} {fmt_x(top['mult'])}"
+                    f" · {label} · {snap['label']}")
+        return f"{emoji} 宽基ETF{label} · {top['name']} {fmt_x(top['mult'])} · {snap['label']}"
     return f"📊 宽基ETF量能 · {snap['label']}"
 
 
@@ -697,14 +749,34 @@ def build_card(snap: dict) -> str:
         head += f"，为近 {BASE_DAYS} 个交易日均值的 {fmt_x(total['mult'])}"
     top = [head + "**"]
 
-    # 异常放量醒目标红（2026-12-13）：达到 surge_x 的标的单独置顶，加粗标红
-    surge = snap.get("surge") or []
-    if surge:
-        sx = snap.get("surge_x", DEFAULT_SURGE_X)
-        parts = "、".join(f"<font color='red'>**{i['name']} {fmt_x(i['mult'])}**</font>"
-                         for i in surge[:6])
-        more = f" 等 {len(surge)} 只" if len(surge) > 6 else ""
-        top.append(f"🚨 **异常放量（≥{sx:g}x）**：{parts}{more} —— 明显高于近 {BASE_DAYS} 日均量，值得留意")
+    # 三档量能分级置顶（2026-12-13）：抓「国家队进场 / 数倍到十倍的牛熊转折」
+    # 极端放量最醒目（红）；明显异动（橙）；关注（黄）。分档列出，达标标的全部置顶。
+    tiers = snap.get("tiers") or []
+    by_tier = {"extreme": [], "notable": [], "watch": []}
+    for t in tiers:
+        if t["tier"] in by_tier:
+            by_tier[t["tier"]].append(t)
+    tier_note = {
+        "extreme": ("🔴 **极端放量（≥{x:g}x）**：{items} —— 成交数倍到十倍，可能是新一轮行情的起点，务必盯盘",
+                    "red"),
+        "notable": ("🟠 **明显异动（≥{x:g}x）**：{items} —— 疑似大资金/国家队进场，值得关注",
+                    "#e08a00"),
+        "watch":   ("🟡 **温和放量（≥{x:g}x）**：{items}", "#c9a000"),
+    }
+    xmap = {"extreme": snap.get("extreme_x", DEFAULT_EXTREME_X),
+            "notable": snap.get("notable_x", DEFAULT_NOTABLE_X),
+            "watch": snap.get("surge_x", DEFAULT_SURGE_X)}
+    any_tier = False
+    for tk in ("extreme", "notable", "watch"):
+        lst = by_tier[tk]
+        if not lst:
+            continue
+        any_tier = True
+        tmpl, color = tier_note[tk]
+        parts = "、".join(f"<font color='{color}'>**{i['name']} {fmt_x(i['mult'])}**</font>"
+                         for i in lst[:6])
+        more = f" 等 {len(lst)} 只" if len(lst) > 6 else ""
+        top.append(tmpl.format(x=xmap[tk], items=parts) + more)
 
     high = sorted((i for i in items if i["flag"] == "high"),
                   key=lambda i: -(i["mult"] or 0))
@@ -715,7 +787,7 @@ def build_card(snap: dict) -> str:
     if low:
         top.append("🔻 缩量：" + "、".join(f"{i['name']} {fmt_x(i['mult'])}" for i in low))
     if not high and not low:
-        top.append(f"没有标的触及放量（≥{snap['high_x']:g}x）或缩量（≤{snap['low_x']:g}x）阈值。")
+        top.append(f"没有标的触及放量（≥{snap['high_x']:g}x）/缩量（≤{snap['low_x']:g}x）或量能异动档（≥{snap.get('surge_x', DEFAULT_SURGE_X):g}x）。")
     top.append("**分组**：" + "｜".join(
         f"{g['group']} {fmt_yi(g['amount'])} {fmt_x(g.get('mult'))}" for g in snap["groups"]))
 
@@ -738,13 +810,19 @@ def build_card(snap: dict) -> str:
         tail.append(f"数据来源：{src}；非交易时段，为上一交易日全天数据，未折算")
     tail.append(DISCLAIMER)
 
-    # 超长时只压缩逐只明细，合计 / 放量缩量 / 来源 / 声明一律保留
+    # 超长时只压缩逐只明细，合计 / 量能分级 / 来源 / 声明一律保留。
+    # 注意省略行（"…其余 N 只"）也要计入预算，否则压缩后加它又超限。
+    _head = "**逐只**（成交额 · 量能倍数 · 涨跌）"
     have = list(body)
-    while have and len("\n".join(top + ["**逐只**（成交额 · 量能倍数 · 涨跌）"] + have + tail)) > MAX_CARD_CHARS:
+    def _omit_line(n):
+        return f"…其余 {n} 只见页面「ETF 量能」" if n > 0 else ""
+    while have and len("\n".join(
+            top + [_head] + have + ([_omit_line(len(body) - len(have))] if len(have) < len(body) else []) + tail
+    )) > MAX_CARD_CHARS:
         have.pop()
-    mid = ["**逐只**（成交额 · 量能倍数 · 涨跌）"] + have
+    mid = [_head] + have
     if len(have) < len(body):
-        mid.append(f"…其余 {len(body) - len(have)} 只见页面「ETF 量能」")
+        mid.append(_omit_line(len(body) - len(have)))
     return "\n".join(top + mid + tail)
 
 
@@ -830,7 +908,8 @@ async def run_snapshot(db, *, push: bool = False, channel_id=None,
             rows, quote_source = await fetch_quotes(codes, at)
             daily, kline_source = await fetch_daily([c for c in codes if c in rows], at.date())
             snap = build_snapshot(watch, rows, daily, at, cfg["high_x"], cfg["low_x"],
-                                  quote_source, kline_source, history, cfg["surge_x"])
+                                  quote_source, kline_source, history,
+                                  cfg["surge_x"], cfg["notable_x"], cfg["extreme_x"])
             snap["card"] = build_card(snap)
             snap["title"] = build_title(snap)
             if not any(i["status"] == "ok" for i in snap["items"]):
