@@ -47,7 +47,7 @@ import { conceptMapApi, type ConceptMapProgress } from '../api/fund';
 import { aiSkillApi, SKILL_EXAMPLE, type AISkillPayload } from '../api/aiSkill';
 import ConfirmDialog from '../components/ConfirmDialog';
 import type { AISkill } from '../types';
-import type { ConnectivityResult, AIConfigOut, DataSourceHealth, DataSourceCache } from '../types';
+import type { ConnectivityResult, AIConfigOut, DataSourceHealth, DataSourceCache, CredentialStatus } from '../types';
 
 /** 秒 → 人话时长 */
 const fmtSpan = (s: number): string =>
@@ -219,6 +219,8 @@ const SystemPage: React.FC = () => {
   const [aiConfig, setAiConfig] = useState<AIConfigOut | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSaving, setAiSaving] = useState(false);
+  // AI 凭证过期预警（2026-12-13）
+  const [credStatus, setCredStatus] = useState<CredentialStatus | null>(null);
   const [selectedPreset, setSelectedPreset] = useState('');
   const [aiModel, setAiModel] = useState('');
   const [aiApiKey, setAiApiKey] = useState('');
@@ -317,6 +319,10 @@ const SystemPage: React.FC = () => {
           setAiModel(cfg.ai_model);
           setAiBaseUrl(cfg.ai_base_url);
           setAiModelId(cfg.ai_model_id || '');
+          // 凭证过期状态（失败静默，不影响主配置）
+          systemApi.getCredentialStatus()
+            .then((cs) => setCredStatus(cs.data || null))
+            .catch(() => {});
           // 匹配预设
           const matched = cfg.presets?.find((p) => p.key === cfg.ai_model);
           if (matched) setSelectedPreset(matched.key);
@@ -405,8 +411,40 @@ const SystemPage: React.FC = () => {
     <Box sx={{ p: 3 }}>
       <Typography variant="h5" sx={{ mb: 3 }}>系统设置</Typography>
 
+      {/* ── AI 凭证过期预警横幅（2026-12-13）── */}
+      {credStatus && (credStatus.status === 'expired' || credStatus.status === 'warning') && (
+        <Alert
+          severity={credStatus.status === 'expired' ? 'error' : 'warning'}
+          sx={{ mb: 3 }}
+          action={
+            <Button
+              color="inherit"
+              size="small"
+              onClick={() => {
+                // 滚动到 AI 配置卡片（凭证就在那里改）
+                document.getElementById('ai-config-card')?.scrollIntoView({ behavior: 'smooth' });
+              }}
+            >
+              去配置
+            </Button>
+          }
+        >
+          <strong>
+            AI 模型凭证{credStatus.status === 'expired' ? '已过期' : '即将过期'}
+          </strong>
+          （通道 {credStatus.channel}）：
+          {credStatus.message}
+          {credStatus.expires_at && <>，到期时间 {new Date(credStatus.expires_at).toLocaleString('zh-CN')}</>}
+          <br />
+          <Typography variant="body2" component="span">
+            周报 AI 综述及其它 AI 点评会受影响。请重新登录对应账号后，把凭证 JSON
+            粘贴到下方「API Key」位置。系统每天 08:30 自动检查，剩余 ≤{credStatus.warn_days} 天时还会推送飞书提醒。
+          </Typography>
+        </Alert>
+      )}
+
       {/* ── AI 配置卡片 ── */}
-      <Card sx={{ mb: 3 }}>
+      <Card id="ai-config-card" sx={{ mb: 3 }}>
         <CardContent>
           <Typography variant="h6" sx={{ mb: 2 }}>AI 模型配置</Typography>
 

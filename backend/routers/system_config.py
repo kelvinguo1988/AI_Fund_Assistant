@@ -171,6 +171,23 @@ async def get_system_config(db: AsyncSession = Depends(get_db)):
     ))
 
 
+@router.get("/ai-credential-status", response_model=ApiResponse[dict])
+async def get_ai_credential_status(db: AsyncSession = Depends(get_db)):
+    """当前使用中的 AI 通道凭证过期状态（2026-12-13）
+
+    前端系统设置页顶部据此显示预警横幅。返回：
+      {channel, status, expires_at, days_left, message, warn_days}
+    status: ok / warning / expired / unknown / missing
+    """
+    from backend.services.credential_health_service import (
+        EXPIRY_WARN_DAYS, check_active_credential,
+    )
+
+    result = await check_active_credential(db)
+    result["warn_days"] = EXPIRY_WARN_DAYS
+    return ApiResponse(data=result)
+
+
 @router.put("", response_model=ApiResponse[AIConfigOut])
 async def update_system_config(
     body: AIConfigUpdate,

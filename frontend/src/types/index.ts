@@ -328,6 +328,16 @@ export interface AIConfigOut {
   build_sha?: string | null;
 }
 
+/** AI 通道凭证过期状态（系统设置页预警横幅用，2026-12-13） */
+export interface CredentialStatus {
+  channel: string;
+  status: 'ok' | 'warning' | 'expired' | 'unknown' | 'missing';
+  expires_at?: string | null;
+  days_left?: number | null;
+  message: string;
+  warn_days: number;
+}
+
 /* ── AI Skills ─────────────────────────────────────────────────── */
 export interface AISkill {
   id: number;

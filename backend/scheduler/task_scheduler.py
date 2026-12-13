@@ -47,6 +47,7 @@ class TaskScheduler:
             asyncio.create_task(self._register_auto_backtest()),
             asyncio.create_task(self._register_advice_backfill()),
             asyncio.create_task(self._register_weekly_report()),
+            asyncio.create_task(self._register_credential_expiry_check()),
         ]
         for t in self._startup_tasks:
             t.add_done_callback(_log_task_err)
@@ -635,6 +636,147 @@ class TaskScheduler:
             await self._register_weekly_report()
         except Exception as e:  # noqa: BLE001
             logger.error(f"重载周报任务失败: {e}")
+
+    # ── AI 凭证过期预警（2026-12-13）──────────────────────────────
+    async def _register_credential_expiry_check(self) -> None:
+        """注册 AI 凭证过期巡检（每日 08:30 Asia/Shanghai）
+
+        背景：trae-cn 凭证 2026-11-28 过期无人察觉，周报 AI 综述静默降级
+        半个月才发现。凭证过期是确定性事件，应提前 3 天预警。
+
+        定在 08:30：早于多数用户的上班时间，也避开 09:00 的周报任务、
+        以及凌晨的数据同步/回测窗口。相同日期只推一次（幂等，见
+        _run_credential_expiry_check 的当日去重）。
+        """
+        job_id = "ai_credential_expiry_check"
+        self._scheduler.add_job(
+            self._run_credential_expiry_check,
+            trigger=CronTrigger(hour=8, minute=30, timezone="Asia/Shanghai"),
+            id=job_id,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=3600,
+        )
+        logger.info("已注册 AI 凭证过期巡检任务（每日 08:30 Asia/Shanghai）")
+
+    async def _run_credential_expiry_check(self) -> None:
+        """检查 -> 如需预警则推飞书 + 埋错误日志。异常只记日志不外抛。"""
+        try:
+            from backend.database import async_session_factory
+            from backend.services.credential_health_service import (
+                check_active_credential, needs_alert, EXPIRY_WARN_DAYS,
+            )
+
+            async with async_session_factory() as session:
+                result = await check_active_credential(session)
+                if not needs_alert(result):
+                    logger.info(
+                        f"AI 凭证巡检: {result['channel']} {result['status']} "
+                        f"（{result['message']}），无需预警"
+                    )
+                    return
+
+                # 当日去重：同一天同一状态只推一次，避免重启后重复轰炸
+                if await self._cred_alert_already_sent_today(session, result):
+                    logger.info(f"AI 凭证预警今日已推送，跳过（{result['channel']}）")
+                    return
+
+                await self._send_credential_alert(session, result)
+                await self._mark_cred_alert_sent(session, result)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"AI 凭证巡检任务异常: {e}", exc_info=True)
+            from backend.services.error_log_service import log_source_failure
+            log_source_failure(
+                module="scheduler.ai_credential_expiry_check",
+                message=f"AI 凭证过期巡检失败: {type(e).__name__}: {e}",
+                category="other",
+            )
+
+    async def _cred_alert_already_sent_today(self, session, result: dict) -> bool:
+        """当日是否已推送过同状态预警（用 system_config 存标记）。"""
+        from sqlalchemy import select
+
+        from backend.models.system_config import SystemConfig
+        from backend.utils.timezone import beijing_today
+
+        key = "_cred_alert_sent"
+        row = (await session.execute(
+            select(SystemConfig).where(SystemConfig.config_key == key)
+        )).scalars().first()
+        if not row:
+            return False
+        # 形如 "2026-12-13:trae-cn:warning"
+        stamp = f"{beijing_today().isoformat()}:{result['channel']}:{result['status']}"
+        return row.config_value == stamp
+
+    async def _mark_cred_alert_sent(self, session, result: dict) -> None:
+        from sqlalchemy import select
+
+        from backend.models.system_config import SystemConfig
+        from backend.utils.timezone import beijing_today
+
+        key = "_cred_alert_sent"
+        stamp = f"{beijing_today().isoformat()}:{result['channel']}:{result['status']}"
+        row = (await session.execute(
+            select(SystemConfig).where(SystemConfig.config_key == key)
+        )).scalars().first()
+        if row:
+            row.config_value = stamp
+        else:
+            session.add(SystemConfig(config_key=key, config_value=stamp))
+        await session.commit()
+
+    async def _send_credential_alert(self, session, result: dict) -> None:
+        """推送飞书预警；无渠道时只埋日志。"""
+        from sqlalchemy import select
+
+        from backend.models.push_channel import PushChannel
+
+        channels = (await session.execute(
+            select(PushChannel).where(PushChannel.enabled == True)  # noqa: E712
+        )).scalars().all()
+
+        icon = "🔴" if result["status"] == "expired" else "🟠"
+        title = f"{icon} AI 模型凭证{'已过期' if result['status'] == 'expired' else '即将过期'}"
+        body = (
+            f"**通道**：{result['channel']}\n"
+            f"**状态**：{result['message']}\n"
+            f"**到期时间**：{result.get('expires_at') or '未知'}\n\n"
+            f"> 周报 AI 综述、其它 AI 点评会受影响。"
+            f"请到系统设置重新配置凭证，或到 magpie 重新登录后复制凭证 JSON 粘贴。"
+        )
+
+        sent = False
+        for ch in channels:
+            try:
+                if ch.channel_type == "feishu" and ch.webhook_url:
+                    from backend.push.feishu import FeishuPush
+                    pusher = FeishuPush(webhook_url=ch.webhook_url, secret=ch.token)
+                    ok = await pusher.send(content=body, title=title)
+                    if ok:
+                        sent = True
+                        logger.info(f"AI 凭证预警已推送飞书: {ch.name}")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"AI 凭证预警推送 {ch.name} 失败: {e}")
+
+        # 无论是否推送成功都埋一条错误日志，前端/日志可查
+        try:
+            from backend.services.error_log_service import log_source_failure
+            log_source_failure(
+                module="ai_credential",
+                message=f"AI 凭证{('已过期' if result['status']=='expired' else '即将过期')}"
+                        f"（{result['channel']}）：{result['message']}",
+                category="dependency",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        if not sent:
+            logger.warning(
+                f"AI 凭证预警未推送成功（无可用渠道），"
+                f"{result['channel']} {result['status']}: {result['message']}"
+            )
 
     async def _register_weekly_report(self) -> None:
         """注册基金池周度复盘任务（周六 HH:MM Asia/Shanghai，默认 09:00）

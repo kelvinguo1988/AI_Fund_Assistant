@@ -15,6 +15,7 @@ import type {
   QualityConfigUpdate,
   MarketTemperature,
   UsMarketTiming,
+  CredentialStatus,
 } from '../types';
 
 const BASE = '/api/system';
@@ -37,6 +38,10 @@ export const systemApi = {
 
   updateFeatureFlags: (data: { etf_hints_enabled?: boolean; otc_hints_enabled?: boolean }) =>
     apiClient.put<ApiResponse<{ etf_hints_enabled: boolean; otc_hints_enabled: boolean }>>(`${BASE}/feature-flags`, data).then((r) => r.data),
+
+  /** 当前 AI 通道凭证过期状态（系统设置页预警横幅用） */
+  getCredentialStatus: () =>
+    apiClient.get<ApiResponse<CredentialStatus>>(`${BASE}/ai-credential-status`).then((r) => r.data),
 
   getIndexValuations: () =>
     apiClient.get<ApiResponse<unknown>>('/api/system/index-valuations').then((r) => r.data),
