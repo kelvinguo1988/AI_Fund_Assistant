@@ -2,8 +2,8 @@
  * 仪表盘页面 — 今日信号概览 + 市场资金流 + 板块排行
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { formatBeijingTime as formatRefreshTime, STRENGTH_CHIP_COLOR, GROWTH_UP, GROWTH_DOWN, growthColor, growthColorOrFlat, scoreCaliberNote } from '../utils/format';
+import React, { useEffect, useState } from 'react';
+import { formatBeijingTime as formatRefreshTime, STRENGTH_CHIP_COLOR, GROWTH_UP, GROWTH_DOWN, growthColorOrFlat, scoreCaliberNote } from '../utils/format';
 import {
   Box,
   Grid,
@@ -41,7 +41,6 @@ import ScoreGauge from '../components/ScoreGauge';
 import FactorRadarChart from '../components/FactorRadarChart';
 import { analysisApi } from '../api/analysis';
 import { fundApi } from '../api/fund';
-import type { FundRealtimeOut } from '../api/fund';
 import { systemApi } from '../api/system';
 import type { IndexValuation, MarketTemperature, UsMarketTiming } from '../types';
 import type { AnalysisResultOut, FundOut, MarketSummaryOut, MarketRegimeOut, SectorFlowItem } from '../types';
@@ -106,10 +105,6 @@ const Dashboard: React.FC = () => {
   const [sectorTab, setSectorTab] = useState(0);
   const [refreshTime, setRefreshTime] = useState<string | null>(null);
 
-  // ── 实时净值预估（场外基金为主）──
-  // 触发时机：页面加载/刷新时一次（force 取新）+ 定时推送任务预热缓存。
-  // 不做前端轮询（2026-08-29 设计变更）；后端快照 60s 缓存防刷新风暴。
-  const [realtimeMap, setRealtimeMap] = useState<Record<string, FundRealtimeOut>>({});
   // ── 指数高低估（模块 C'）──
   const [indexValuations, setIndexValuations] = useState<IndexValuation[]>([]);
   // ── 市场温度计（中证800 PE+PB 分位，只作行动参考）──
@@ -117,19 +112,7 @@ const Dashboard: React.FC = () => {
   // ── 美股择时风险面板（美元价月末趋势 + VIX → 本月动作；动作是节奏规则，不给权益比例）──
   const [usTiming, setUsTiming] = useState<UsMarketTiming | null>(null);
 
-  const loadRealtime = useCallback(async (force = false) => {
-    try {
-      const res = await fundApi.realtime(force);
-      if (res.data && Object.keys(res.data).length > 0) {
-        setRealtimeMap(res.data);
-      }
-    } catch {
-      // 实时估值为增强功能，失败静默（不打扰主流程）
-    }
-  }, []);
-
   useEffect(() => {
-    loadRealtime(true);
     systemApi.getIndexValuations()
       .then((r) => setIndexValuations((r.data as IndexValuation[]) || []))
       .catch(() => { /* 估值卡片失败静默 */ });
@@ -141,7 +124,7 @@ const Dashboard: React.FC = () => {
     systemApi.getUsMarketTiming()
       .then((r) => setUsTiming(r.data ?? null))
       .catch(() => { /* 境外源不稳，失败静默 —— 这块是风险参考，不该挡主流程 */ });
-  }, [loadRealtime]);
+  }, []);
 
 
   /** 加载缓存数据（快速） */
@@ -1047,7 +1030,6 @@ const Dashboard: React.FC = () => {
                 <TableRow>
                   <TableCell>基金代码</TableCell>
                   <TableCell>基金名称</TableCell>
-                  <TableCell>实时估值</TableCell>
                   <TableCell>
                     <Tooltip title={`${scoreCaliber}；钳位范围 -8.5 ~ +8.5（因子总权重 8.3）`}>
                       <span>评分(池内相对分)</span>
@@ -1060,8 +1042,6 @@ const Dashboard: React.FC = () => {
               </TableHead>
               <TableBody>
                 {results.map((r) => {
-                  const rt = realtimeMap[r.fund_code];
-                  const pct = rt?.growth_pct;
                   return (
                   <TableRow
                     key={r.id}
@@ -1072,32 +1052,6 @@ const Dashboard: React.FC = () => {
                   >
                     <TableCell>{r.fund_code}</TableCell>
                     <TableCell>{r.fund_name}</TableCell>
-                    <TableCell>
-                      {pct != null ? (
-                        <Tooltip
-                          title={
-                            (rt.source === 'fundgz'
-                              ? '天天基金官方盘中估值'
-                              : rt.source === 'etf_spot'
-                              ? '场内实时行情'
-                              : `持仓加权估算（覆盖率 ${Math.round((rt.coverage ?? 0) * 100)}%，${rt.est_model === 'position_aware' ? '未披露股票仓位部分按指数混合' : rt.est_model === 'index_blend' ? '含指数混合' : '归一法'}）`)
-                            + (rt.quote_time ? `\n行情时间: ${rt.quote_time}` : '')
-                            + (rt.hints?.length
-                              ? '\n' + rt.hints.map((h) => `${h.level === 'warning' ? '⚠' : h.level === 'positive' ? '✓' : 'ℹ'} ${h.message}`).join('\n')
-                              : '')
-                          }
-                        >
-                          <span style={{
-                            color: growthColor(pct),
-                            fontWeight: 500,
-                          }}>
-                            {pct > 0 ? '+' : ''}{pct.toFixed(2)}%
-                          </span>
-                        </Tooltip>
-                      ) : (
-                        <span style={{ color: '#bbb' }}>—</span>
-                      )}
-                    </TableCell>
                     <TableCell>{r.weighted_score}</TableCell>
                     <TableCell>{Math.round(r.equity_ratio * 100)}%</TableCell>
                     <TableCell>
@@ -1115,7 +1069,7 @@ const Dashboard: React.FC = () => {
                 })}
                 {results.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={7} align="center">暂无分析数据</TableCell>
+                    <TableCell colSpan={6} align="center">暂无分析数据</TableCell>
                   </TableRow>
                 )}
               </TableBody>
