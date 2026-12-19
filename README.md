@@ -546,6 +546,8 @@ ETF 快照（fund_realtime_service）    东财全市场 → 腾讯按需 / 腾�
 
 雪球的凭证是匿名 token，客户端在 `backend/data_sources/xueqiu_source.py`：请求串行、相邻间隔 0.3~0.8s、任一请求失败后冷却 600s。雪球只做降级，**不参与基金池分析的数据链**。
 
+**同花顺金融数据（官方接口，设计待确认，尚未接入任何链路）**：借哪些、怎么接、怎么测，见 `docs/HITHINK_BORROW_PLAN.md`。接入前的验证脚本是 `scripts/verify_hithink_source.py`：不带 Key 只查连通性和错误契约（2 个请求）；`--auth` 做 8 个请求的对照检查（Key 取自环境变量 `HITHINK_FINANCE_API_KEY` 或 `~/.config/hithink-finance/credentials.env`，脚本不打印、不落盘）。全程串行、不重试，遇到限流立即停。
+
 任一源连续失败后降级，冷却期满（`_RECOVERY_COOLDOWN` = 5 分钟）由 `adapter.probe()` 决定复原还是继续冷却（探测未通过则重新计时，不会一到点就撞回被封接口）。
 
 **「这个代码没有记录」不是源故障**：`get_fund_data` 抛 `NoDataError` 表示确定性空结果（如已清盘代码），降级链不 `mark_degraded`、
