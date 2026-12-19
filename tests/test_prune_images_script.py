@@ -35,6 +35,25 @@ class TestSafetyInvariants:
         assert m, "PATTERNS 应有默认值"
         assert "backend" in m.group(1) and "frontend" in m.group(1)
 
+    def test_matches_nas_tagged_images(self, src):
+        """NAS 线上镜像是 ai_fund_assistant-backend:<sha>（2026-12-19 实测漏匹配）
+
+        此前只匹配 `backend` 与 ghcr 路径，清理脚本在 NAS 上一直「删除 0 个」，
+        镜像累积到 38 个 / 4 GB。这条锁住第三种命名。
+        """
+        import subprocess
+
+        m = re.search(r'PATTERNS="\$\{PRUNE_PATTERNS:-([^}]+)\}"', src)
+        pattern = m.group(1)
+        for repo in ("ai_fund_assistant-backend", "ai_fund_assistant-frontend"):
+            assert subprocess.run(["grep", "-qE", pattern],
+                                  input=repo, text=True).returncode == 0, repo
+        # 不能顺手把别的项目也纳进来
+        for repo in ("ai_fund_assistant-backend-old", "securitycopilot-backend",
+                     "backend2", "ghcr.io/x/other/backend"):
+            assert subprocess.run(["grep", "-qE", pattern],
+                                  input=repo, text=True).returncode != 0, repo
+
     def test_skips_images_in_use(self, src):
         """在用镜像（含已停止容器）必须跳过"""
         assert "is_in_use" in src

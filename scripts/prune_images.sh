@@ -27,7 +27,12 @@ KEEP="${1:-2}"
 DRY_RUN="${DRY_RUN:-0}"
 
 # 本项目镜像的 Repository 匹配规则（不匹配的一律不碰）
-PATTERNS="${PRUNE_PATTERNS:-^(backend|frontend)$|/ai_fund_assistant/(backend|frontend)$}"
+# 三种命名都要覆盖：
+#   backend / frontend                  —— compose 在项目目录里 build 的默认名
+#   ghcr.io/<owner>/ai_fund_assistant/… —— CI 推的镜像
+#   ai_fund_assistant-backend:<sha>     —— NAS 线上实际用的（2026-12-19 发现此前漏匹配，
+#                                          导致清理脚本在 NAS 上「删除 0 个」，镜像累积到 38 个 / 4 GB）
+PATTERNS="${PRUNE_PATTERNS:-^(backend|frontend)$|/ai_fund_assistant/(backend|frontend)$|^ai_fund_assistant-(backend|frontend)$}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 info() { printf "${BLUE}[prune]${NC} %s\n" "$*"; }
