@@ -215,6 +215,10 @@ docker compose -f docker-compose.yml -f docker-compose.nas.yml up -d
 docker compose build --build-arg APP_BUILD_SHA=$(git rev-parse --short HEAD)
 ```
 
+> 线上 QNAP 实际跑的不是这条路径，而是「按 commit 短哈希打 tag 的镜像 + 一份不进 git 的
+> run compose」（容器名 `ai_fund_assistant-*`、端口 32803/32804）。完整步骤、回滚与坑见
+> `docs/NAS_DEPLOY.md`。
+
 ### 本地开发
 
 ```bash
