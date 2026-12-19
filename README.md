@@ -546,7 +546,7 @@ ETF 快照（fund_realtime_service）    东财全市场 → 腾讯按需 / 腾�
 
 雪球的凭证是匿名 token，客户端在 `backend/data_sources/xueqiu_source.py`：请求串行、相邻间隔 0.3~0.8s、任一请求失败后冷却 600s。雪球只做降级，**不参与基金池分析的数据链**。
 
-**同花顺金融数据（官方接口，设计待确认，尚未接入任何链路）**：借哪些、怎么接、怎么测，见 `docs/HITHINK_BORROW_PLAN.md`，重点两项是龙虎榜机构与游资观察、全市场趋势研究。接入前的验证脚本是 `scripts/verify_hithink_source.py`：不带 Key 只查连通性和错误契约（2 个请求）；`--auth` 做 12 个请求的对照检查（ETF、龙虎榜游资榜、全市场快照、全市场数据导出权限；Key 取自环境变量 `HITHINK_FINANCE_API_KEY` 或 `~/.config/hithink-finance/credentials.env`，脚本不打印、不落盘）。全程串行、不重试，遇到限流立即停。
+**同花顺金融数据（官方接口，设计待确认，尚未接入任何链路）**：借哪些、怎么接、怎么测，见 `docs/HITHINK_BORROW_PLAN.md`，重点两项是龙虎榜机构与游资观察、全市场趋势研究，数据都取自同花顺接口。接入前的验证脚本是 `scripts/verify_hithink_source.py`：不带 Key 只查连通性和错误契约（2 个请求）；`--auth` 做 17 个请求的对照检查（ETF、龙虎榜、全市场数据导出的权限与文件体积、A 股代码表、指数日线、全市场快照；Key 取自环境变量 `HITHINK_FINANCE_API_KEY` 或 `~/.config/hithink-finance/credentials.env`，脚本不打印、不落盘）。全程串行、不重试，遇到限流立即停。
 
 任一源连续失败后降级，冷却期满（`_RECOVERY_COOLDOWN` = 5 分钟）由 `adapter.probe()` 决定复原还是继续冷却（探测未通过则重新计时，不会一到点就撞回被封接口）。
 

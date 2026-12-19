@@ -7,13 +7,14 @@
 
 用法（仓库根目录）：
     python3 scripts/verify_hithink_source.py                  # 不需要 Key 的检查（2 个请求）
-    python3 scripts/verify_hithink_source.py --auth           # 需要 Key 的对照检查（共 12 个请求）
+    python3 scripts/verify_hithink_source.py --auth           # 需要 Key 的对照检查（共 17 个请求）
     python3 scripts/verify_hithink_source.py --auth --save-fixtures tests/fixtures/hithink
     python3 scripts/verify_hithink_source.py --auth --dump-probe   # 另外下载「近 10 个交易日全市场日K」看体积和字段
 
-带 Key 的检查覆盖：ETF 代码后缀与快照、日线批量、交易日历、错误码、龙虎榜（全部榜与游资榜）、
-全市场快照的单页上限、全市场数据导出的下载权限 —— 后三项决定「龙虎榜观察」和「全市场趋势研究」
-两个模块能走哪条数据路径（见 docs/HITHINK_BORROW_PLAN.md §3.1、§3.2）。
+带 Key 的检查覆盖：ETF 代码后缀与快照、日线批量、交易日历、错误码；龙虎榜（全部榜与游资榜）；
+全市场趋势研究要用的四样 —— 全市场数据导出的下载权限与文件体积（近 10 个交易日、10 年全量、
+复权因子）、A 股代码表、指数代码、指数日线；以及全市场快照的单页上限（没有下载权限时的退路）。
+见 docs/HITHINK_BORROW_PLAN.md §3.1、§3.2。
 
 Key 的来源（二选一；脚本不打印、不落盘）：
     环境变量 HITHINK_FINANCE_API_KEY
@@ -372,18 +373,87 @@ def check_auth(r: Runner) -> None:
                  f"实得 {got} 行，代码表共 {total} 只 → 每天约 {pages} 个请求；数据时间 "
                  f"{ms_to_bj(stamp) if isinstance(stamp, (int, float)) else stamp}")
 
-    print("\n[8] 全市场数据下载权限（只取签名，不下载；预签名地址不打印、不保存）")
-    _, body = r.call("dump_sign", "/api/dump/market-dumps/daily-k-10d/download-url", {},
-                     save=False)
-    data = fld(body, "data") or {}
-    if isinstance(fld(data, "presigned_url"), str) and fld(data, "presigned_url"):
-        r.record("最近 10 个交易日全市场日K：有下载权限", True,
-                 f"过期时间 {fld(data, 'presigned_url_expires_at')}")
+    print("\n[8] 全市场数据导出：下载权限与文件体积（只取签名、只读文件头，不下载；预签名地址不打印、不保存）")
+    dumps = (
+        ("dump_sign", "/api/dump/market-dumps/daily-k-10d/download-url", "近 10 个交易日全市场日K"),
+        ("dump_sign_full", "/api/dump/market-dumps/daily-k/download-url", "10 年全市场日K（全量）"),
+        ("dump_sign_adj", "/api/dump/market-dumps/adjustment-factors/download-url", "复权因子事件"),
+    )
+    for label, path, title in dumps:
+        _, body = r.call(label, path, {}, save=False)
+        data = fld(body, "data") or {}
+        url = fld(data, "presigned_url")
+        if isinstance(url, str) and url:
+            tag = release_tag(url)
+            r.record(f"{title}：有下载权限", True,
+                     f"过期时间 {fld(data, 'presigned_url_expires_at')}；{describe_size(*peek_parquet(url))}"
+                     + (f"；文件发布标记 {tag}（据此判断增量文件每天几点生成）" if tag else ""))
+        else:
+            r.record(f"{title}：有下载权限", False,
+                     f"code={envelope_code(body)!r} message={fld(body, 'message')!r}")
+        if label == "dump_sign" and url and r.dump_probe:
+            probe_dump(r, url)
+
+    print("\n[9] A 股代码表（全市场面板的股票范围）")
+    _, body = r.call("a_share_list", "/api/meta/tickers/list",
+                     {"asset_type": "a-share", "limit": 10000})
+    items = data_items(body)
+    exch = {}
+    for it in items:
+        e = str(fld(it, "exchange"))
+        exch[e] = exch.get(e, 0) + 1
+    r.record("A 股代码表可用（一次取完）", envelope_code(body) == 0 and len(items) > 1000,
+             f"{len(items)} 只，交易所分布 {exch}（文档口径 5000 多只）")
+
+    print("\n[10] 指数代码与指数日线（市场宽度要和指数对照）")
+    _, body = r.call("idx_search", "/api/meta/tickers/search",
+                     {"q": "000300", "asset_type": "a-share-index", "limit": 5})
+    found = [(fld(it, "thscode"), fld(it, "name")) for it in data_items(body)]
+    r.record("按代码检索指数的结果（只记录）", "info", f"{found}")
+    hs300 = next((c for c, n in found if n == "沪深300" and isinstance(c, str)), None)
+    if not hs300:
+        r.record("指数日线批量可用", None, "没检索到「沪深300」的指数代码，跳过")
     else:
-        r.record("最近 10 个交易日全市场日K：有下载权限", False,
-                 f"code={envelope_code(body)!r} message={fld(body, 'message')!r}")
-    if r.dump_probe:
-        probe_dump(r, fld(data, "presigned_url"))
+        _, body = r.call("idx_hist", "/api/a-share-index/prices/historical-batch",
+                         {"thscodes": hs300, "interval": "1d",
+                          "start": int((now - timedelta(days=30)).timestamp() * 1000),
+                          "end": int(now.timestamp() * 1000)})
+        bars = [b for g in data_items(body) for b in fld(g, "item") or []]
+        r.record("指数日线批量可用", envelope_code(body) == 0 and bool(bars),
+                 f"{hs300} 近 30 天 {len(bars)} 根")
+
+
+def release_tag(url) -> "str | None":
+    """预签名地址路径里的发布时间标记（如 2026-06-23T03-15-00Z）。只返回这一个时间串，不返回地址。"""
+    m = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z)", url or "")
+    return m.group(1) if m else None
+
+
+def peek_parquet(url) -> tuple:
+    """只读文件开头 4 个字节：确认是 Parquet，并读出总体积。
+
+    预签名地址只放在本地变量里；请求不带 API Key。返回 (文件头是否正确，出错时为 None, 总字节数)。
+    """
+    req = request.Request(url, headers={"Range": "bytes=0-3"})
+    try:
+        with request.urlopen(req, timeout=30) as resp:
+            head = resp.read(4)
+            tail = (resp.headers.get("Content-Range") or "").rsplit("/", 1)[-1]
+            if tail.isdigit():
+                return head == b"PAR1", int(tail)
+            length = resp.headers.get("Content-Length") or ""   # 服务端不认 Range：这就是整个文件的长度
+            return head == b"PAR1", int(length) if length.isdigit() else 0
+    except Exception as e:
+        return None, type(e).__name__
+
+
+def describe_size(magic_ok, info) -> str:
+    if magic_ok is None:
+        return f"读文件头失败（{info}），体积未知"
+    note = "Parquet 文件头正确" if magic_ok else "文件头不是 Parquet，需要核对"
+    if isinstance(info, int) and info > 0:
+        return f"{note}，约 {info / 1048576:.1f} MB"
+    return f"{note}，体积未知"
 
 
 def probe_dump(r: Runner, url) -> None:
@@ -470,7 +540,7 @@ def main(argv=None) -> int:
         return 2
     runner = Runner(key, args.save_fixtures)
     runner.dump_probe = args.dump_probe
-    total = 12 if args.auth else 2
+    total = 17 if args.auth else 2
     print(f"目标 {BASE}；请求串行，间隔 ≥ {MIN_GAP:.0f}s；不重试；计划发 {total} 个请求")
     try:
         check_no_auth(runner)

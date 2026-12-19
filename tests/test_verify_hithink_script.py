@@ -222,8 +222,10 @@ class TestNoAuthFlow:
         assert "***" in out.getvalue()
 
 
-# ── 带 Key 的检查（龙虎榜 / 全市场快照 / 全市场数据导出）────────────────────────
-# 这三项决定「龙虎榜观察」「全市场趋势研究」走哪条数据路径；响应形状取自对方接口文档的示例。
+# ── 带 Key 的检查（龙虎榜 / 全市场趋势研究要用的接口）──────────────────────────
+# 响应形状取自对方接口文档的示例；预签名地址用明显是假的主机名。
+
+DUMP = "https://bucket.example.invalid/{name}/2026-12-19T03-15-00Z.parquet?X-Amz-Credential=SECRET&Signature=SIG"
 
 
 def _today_bj():
@@ -243,10 +245,18 @@ def _last_weekdays(n):
     return list(reversed(out))
 
 
-def _auth_responses(dump_denied=False):
+def _signed(name):
+    return json.dumps({"code": 0, "message": "success", "request_id": "r", "data": {
+        "presigned_url": DUMP.format(name=name),
+        "presigned_url_expires_at": "2026-12-19T10:00:00Z"}}).encode()
+
+
+def _auth_responses(dump_denied=None):
+    """按脚本发请求的顺序排列。dump_denied 取 '10d' 或 'full' 时，对应那个导出没有权限。"""
     now_ms = int(time.time() * 1000)
     ok = lambda data: json.dumps({"code": 0, "message": "success", "request_id": "r", "data": data}).encode()
     days = _last_weekdays(3)
+    denied = _envelope(2004, "no permission")
     return [
         (200, (FIXTURES / "hithink_noauth_snapshot.json").read_bytes()),
         (200, (FIXTURES / "hithink_badauth_snapshot.json").read_bytes()),
@@ -266,10 +276,13 @@ def _auth_responses(dump_denied=False):
         (200, ok({"trade_date": str(_today_bj()), "hot_money_items": [
             {"name": "甲", "buying": 2.5e8, "rows": [{"thscode": "000001.SZ"}]}]})),
         (200, ok({"total": 5400, "timestamp": now_ms, "item": [{"thscode": "600000.SH"}] * 100})),
-        (200, _envelope(2004, "no permission") if dump_denied else
-         json.dumps({"code": 0, "message": "success", "request_id": "r", "data": {
-             "presigned_url": "https://bucket.example.invalid/x.parquet?X-Amz-Credential=SECRET&Signature=SIG",
-             "presigned_url_expires_at": "2026-12-19T10:00:00Z"}}).encode()),
+        (200, denied if dump_denied == "10d" else _signed("k10")),
+        (200, denied if dump_denied == "full" else _signed("kfull")),
+        (200, _signed("adj")),
+        (200, ok({"item": [{"thscode": "600000.SH", "exchange": "SH"}] * 1500})),
+        (200, ok({"item": [{"thscode": "000300.SH", "ticker": "000300", "name": "沪深300"}]})),
+        (200, ok({"item": [{"thscode": "000300.SH", "item": [
+            {"date_ms": _ms(d), "close_price": 4000.0} for d in days]}]})),
     ]
 
 
@@ -285,71 +298,118 @@ def _run_auth(fake, monkeypatch, argv, responses):
     return code, opener, out.getvalue()
 
 
+class _Remote(io.BytesIO):
+    """假的远端文件：带响应头，可以当上下文管理器用。"""
+
+    def __init__(self, payload, headers=None):
+        super().__init__(payload)
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@pytest.fixture
+def remote(monkeypatch, tmp_path):
+    """假的文件服务器：带 Range 的请求只回 4 个字节和 Content-Range，否则回整个「文件」。
+    返回一个列表，记录每次被请求的 (Range 头, 地址)。"""
+    seen = []
+    payload = b"PAR1" + b"\0" * (2 * 1048576)
+
+    def fake_urlopen(req, timeout=0):
+        rng = req.headers.get("Range") if hasattr(req, "headers") else None
+        seen.append((rng, req.full_url if hasattr(req, "full_url") else req))
+        if rng:
+            return _Remote(b"PAR1", {"Content-Range": "bytes 0-3/2500000"})
+        return _Remote(payload)
+
+    monkeypatch.setattr(v.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(v, "describe_parquet", lambda path: "描述")
+    monkeypatch.setattr(v.tempfile, "gettempdir", lambda: str(tmp_path))
+    return seen
+
+
 class TestAuthFlow:
-    def test_full_run_passes_with_twelve_requests(self, fake, monkeypatch):
+    def test_full_run_passes_with_seventeen_requests(self, fake, monkeypatch, remote):
         code, opener, out = _run_auth(fake, monkeypatch, ["--auth"], _auth_responses())
         assert code == 0, out
-        assert len(opener.seen) == 12
+        assert len(opener.seen) == 17
         paths = [url.split("?")[0] for url, _ in opener.seen]
-        assert "https://fuyao.aicubes.cn/api/a-share/special-data/dragon-tiger-list" in paths
-        assert "https://fuyao.aicubes.cn/api/a-share/prices/snapshot" in paths
-        assert "https://fuyao.aicubes.cn/api/dump/market-dumps/daily-k-10d/download-url" in paths
+        base = "https://fuyao.aicubes.cn/api/"
+        for path in ("a-share/special-data/dragon-tiger-list", "a-share/prices/snapshot",
+                     "dump/market-dumps/daily-k-10d/download-url",
+                     "dump/market-dumps/daily-k/download-url",
+                     "dump/market-dumps/adjustment-factors/download-url",
+                     "meta/tickers/list", "a-share-index/prices/historical-batch"):
+            assert base + path in paths, path
         assert "SECRET" not in out
         assert "[不符]" not in out                    # 汇总行里本来就有「不符 0 项」，只看逐项标记
+        assert "Parquet 文件头正确，约 2.4 MB" in out
+        assert "1500 只，交易所分布 {'SH': 1500}" in out
+        assert "000300.SH 近 30 天 3 根" in out
+        assert "文件发布标记 2026-12-19T03-15-00Z" in out
 
-    def test_presigned_url_is_never_saved_or_printed(self, fake, monkeypatch, tmp_path):
+    def test_presigned_url_is_never_saved_or_printed(self, fake, monkeypatch, remote, tmp_path):
         fx = tmp_path / "fx"
         code, opener, out = _run_auth(fake, monkeypatch, ["--auth", "--save-fixtures", str(fx)],
                                       _auth_responses())
         assert code == 0
         saved = sorted(p.name for p in fx.iterdir())
-        assert len(saved) == 11 and not any("dump" in n for n in saved)
+        assert len(saved) == 14 and not any("dump" in n for n in saved)   # 三个导出签名都不落盘
         assert all("SECRET" not in p.read_text() for p in fx.iterdir())
         assert "SECRET" not in out and "X-Amz" not in out
 
-    def test_dump_permission_denied_is_a_mismatch_not_a_crash(self, fake, monkeypatch):
-        code, opener, out = _run_auth(fake, monkeypatch, ["--auth"], _auth_responses(dump_denied=True))
+    @pytest.mark.parametrize("which, title", [("10d", "近 10 个交易日"), ("full", "全量")])
+    def test_dump_permission_denied_is_a_mismatch_not_a_crash(self, fake, monkeypatch, remote,
+                                                              which, title):
+        code, opener, out = _run_auth(fake, monkeypatch, ["--auth"], _auth_responses(dump_denied=which))
         assert code == 1
-        assert "下载权限" in out and "2004" in out
-        assert len(opener.seen) == 12          # 2004 不中止，前面的检查照常完成
+        assert title in out and "2004" in out
+        assert len(opener.seen) == 17          # 2004 不中止，后面的检查照常完成
 
-    def test_snapshot_page_cap_is_recorded_as_information(self, fake, monkeypatch):
+    def test_snapshot_page_cap_is_recorded_as_information(self, fake, monkeypatch, remote):
         code, _, out = _run_auth(fake, monkeypatch, ["--auth"], _auth_responses())
         assert code == 0
         assert "实得 100 行，代码表共 5400 只 → 每天约 54 个请求" in out
 
-    def test_hot_money_board_empty_is_reported(self, fake, monkeypatch):
+    def test_hot_money_board_empty_is_reported(self, fake, monkeypatch, remote):
         resp = _auth_responses()
         resp[9] = (200, json.dumps({"code": 0, "message": "success", "request_id": "r",
                                     "data": {"trade_date": "2026-12-18", "hot_money_items": []}}).encode())
         code, _, out = _run_auth(fake, monkeypatch, ["--auth"], resp)
         assert code == 1 and "游资榜 code=0 且有数据" in out
 
-    def test_dump_probe_downloads_without_api_key_and_cleans_up(self, fake, monkeypatch, tmp_path):
-        class _DL(io.BytesIO):
-            def __enter__(self):
-                return self
+    def test_a_share_list_too_small_is_reported(self, fake, monkeypatch, remote):
+        resp = _auth_responses()
+        resp[14] = (200, json.dumps({"code": 0, "message": "success", "request_id": "r",
+                                     "data": {"item": [{"thscode": "600000.SH"}] * 40}}).encode())
+        code, _, out = _run_auth(fake, monkeypatch, ["--auth"], resp)
+        assert code == 1 and "A 股代码表可用" in out and "40 只" in out
 
-            def __exit__(self, *a):
-                return False
+    def test_index_history_skipped_when_index_code_not_found(self, fake, monkeypatch, remote):
+        resp = _auth_responses()
+        resp[15] = (200, json.dumps({"code": 0, "message": "success", "request_id": "r", "data": {"item": []}}).encode())
+        resp.pop(16)
+        code, opener, out = _run_auth(fake, monkeypatch, ["--auth"], resp)
+        assert code == 0
+        assert len(opener.seen) == 16 and "[跳过] 指数日线批量可用" in out
 
-        seen = []
-
-        def fake_urlopen(url, timeout=0):
-            seen.append(url)
-            return _DL(b"PAR1" + b"\0" * (2 * 1048576))
-
-        monkeypatch.setattr(v.request, "urlopen", fake_urlopen)
-        monkeypatch.setattr(v, "describe_parquet", lambda path: "描述")
-        monkeypatch.setattr(v.tempfile, "gettempdir", lambda: str(tmp_path))
+    def test_dump_probe_downloads_only_the_small_file_without_api_key(self, fake, monkeypatch,
+                                                                      remote, tmp_path):
         code, opener, out = _run_auth(fake, monkeypatch, ["--auth", "--dump-probe"], _auth_responses())
         assert code == 0, out
-        assert len(seen) == 1 and "X-Amz-Credential=SECRET" in seen[0]
-        assert seen[0].startswith("https://bucket.example.invalid/")     # 下载走另一台主机
+        peeks = [u for rng, u in remote if rng == "bytes=0-3"]
+        downloads = [u for rng, u in remote if not rng]
+        assert len(peeks) == 3 and len(downloads) == 1
+        assert "/k10/" in downloads[0]                        # 只下载近 10 个交易日的小文件
+        assert all(u.startswith("https://bucket.example.invalid/") for _, u in remote)
         assert [key for _, key in opener.seen] == (
-            [None, "invalid-key-for-contract-check"] + ["sk-test-key"] * 10)   # Key 只发往官方域名
+            [None, "invalid-key-for-contract-check"] + ["sk-test-key"] * 15)   # Key 只发往官方域名
         assert "SECRET" not in out and "2.0 MB" in out
-        assert list(tmp_path.iterdir()) == []                              # 临时文件已删
+        assert list(tmp_path.iterdir()) == []                # 临时文件已删
 
     def test_dump_probe_requires_auth(self, fake, monkeypatch, capsys):
         monkeypatch.setattr(v, "load_key", lambda: "sk-test-key")
@@ -364,3 +424,51 @@ class TestAuthFlow:
         f.write_bytes(b"PAR1")
         assert "没有 duckdb / pyarrow" in v.describe_parquet(f)
 
+
+class TestPeekParquet:
+    """看文件体积：只读开头 4 个字节，不下载整个文件。"""
+
+    def test_reads_four_bytes_and_total_size(self, monkeypatch):
+        asked = []
+
+        def fake(req, timeout=0):
+            asked.append(req.headers.get("Range"))
+            return _Remote(b"PAR1", {"Content-Range": "bytes 0-3/945000000"})
+
+        monkeypatch.setattr(v.request, "urlopen", fake)
+        assert v.peek_parquet("https://x.invalid/a?Signature=S") == (True, 945000000)
+        assert asked == ["bytes=0-3"]
+
+    def test_server_without_range_support_falls_back_to_content_length(self, monkeypatch):
+        monkeypatch.setattr(v.request, "urlopen",
+                            lambda req, timeout=0: _Remote(b"PAR1", {"Content-Length": "1200"}))
+        assert v.peek_parquet("https://x.invalid/a") == (True, 1200)
+
+    def test_wrong_magic_is_flagged(self, monkeypatch):
+        monkeypatch.setattr(v.request, "urlopen",
+                            lambda req, timeout=0: _Remote(b"<htm", {"Content-Range": "bytes 0-3/500"}))
+        assert v.peek_parquet("https://x.invalid/a") == (False, 500)
+
+    def test_error_does_not_leak_url(self, monkeypatch):
+        def boom(req, timeout=0):
+            raise OSError("failed to connect to " + req.full_url)
+
+        monkeypatch.setattr(v.request, "urlopen", boom)
+        magic, info = v.peek_parquet("https://x.invalid/a?Signature=SECRET")
+        assert magic is None and info == "OSError"
+        assert "SECRET" not in v.describe_size(magic, info)
+
+    @pytest.mark.parametrize("magic, info, expected", [
+        (True, 945000000, "Parquet 文件头正确，约 901.2 MB"),
+        (False, 500, "文件头不是 Parquet，需要核对，约 0.0 MB"),
+        (True, 0, "Parquet 文件头正确，体积未知"),
+    ])
+    def test_describe_size(self, magic, info, expected):
+        assert v.describe_size(magic, info) == expected
+
+
+    def test_release_tag_is_extracted_without_the_rest_of_the_url(self):
+        url = "https://bucket.example.invalid/daily-k-10d/2026-12-19T03-15-00Z.parquet?X-Amz-Credential=SECRET"
+        assert v.release_tag(url) == "2026-12-19T03-15-00Z"
+        assert v.release_tag("https://bucket.example.invalid/x.parquet?Signature=SECRET") is None
+        assert v.release_tag(None) is None
