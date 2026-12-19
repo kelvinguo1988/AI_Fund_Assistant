@@ -18,7 +18,11 @@ permissions:
 
 jobs:
   backend-tests:
-    runs-on: ubuntu-latest
+    # 钉 22.04：ubuntu-latest 已切到 26.04，actions/setup-python 在 26.04 上没有
+    # 3.9 的预编译版本，job 在「Set up Python」这一步就失败（2026-12-19 起每次
+    # push 都是红的，测试一条没跑）。22.04 仍提供 3.9，与 backend/Dockerfile 的
+    # python:3.9-slim 对齐。
+    runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
       - name: Checkout

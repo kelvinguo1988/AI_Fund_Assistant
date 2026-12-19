@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- [修复] CI 后端任务改钉 `ubuntu-22.04`：`ubuntu-latest` 已切到 26.04，`actions/setup-python` 在 26.04 上没有 Python 3.9 的预编译版本，job 在「Set up Python」就失败——自 2026-12-19 起每次 push 的 `backend-tests` 都是红的，测试一条没跑（`test_workflow_is_valid_yaml` 原本硬断言 `ubuntu-latest`，一并放宽为 GitHub 托管的 Ubuntu）
+- [修复] `scripts/prune_images.sh` 两处：仓库名匹配补上 NAS 线上实际使用的 `ai_fund_assistant-backend|frontend`（此前一直「删除 0 个」，NAS 上累积到 38 个镜像 / 4 GB），并拒绝删除手工命名的 tag（dry-run 实测会删掉 `rollback_20261213` 这个回滚锚点，现在只删 commit 短哈希与 `latest`）
 - [文档] 新增 `docs/NAS_DEPLOY.md`：记录 QNAP 线上实际的部署路径（`git archive` 推源码 → NAS 本地 `docker build` 打 commit 短哈希 tag → 不进 git 的 run compose 接管 `ai_fund_assistant-*` 容器，端口 32803/32804），含回滚步骤与几个坑（GHCR 从 NAS 拉取约 4 MB/分钟不可用、`docker compose build` 会生成与线上不一致的容器名与端口、镜像清理脚本匹配不到本项目 tag）
 - [改进] 同花顺 Key 的后台配置入口收口到 `PUT /api/system`：页面上输入框留空点「保存」不再把 Key 删掉（提示改为「要删除请点清除」），删除只走「清除」按钮；移除 `hithink_source.save_key` 这第二套写库实现，保存非空值同时清鉴权冷却，响应只回 `hithink_key_set` 布尔
 - [新功能] 同花顺接口调用模块（`backend/data_sources/hithink_source.py`）：`X-api-key` 鉴权、错误码分类、串行限速（0.25s 间隔 + 抖动）、5xx 重试 2 次、鉴权/失败/限流三类冷却、200 次/日自设上限与日限额熔断（持久化到 `hithink_daily_quota_until`，次日 00:05 恢复）；预签名下载地址只留内存，不写日志、不进接口返回、不存夹具；Key 只从系统设置页或用户级凭据文件读取，不回显

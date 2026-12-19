@@ -251,7 +251,9 @@ class TestCiActuallyGates:
         doc = yaml.safe_load(self.CI_PATH.read_text(encoding="utf-8"))
         assert set(doc["jobs"]) == {"backend-tests", "frontend-build"}
         for job in doc["jobs"].values():
-            assert job["runs-on"] == "ubuntu-latest" and job["steps"]
+            # backend-tests 钉在 22.04（26.04 没有 Python 3.9 的预编译包），
+            # 其余仍是 ubuntu-latest；这里只要求是 GitHub 托管的 Ubuntu
+            assert job["runs-on"].startswith("ubuntu-") and job["steps"]
         # PyYAML 按 YAML 1.1 把裸 `on:` 解析成布尔键 True，触发器挂在它下面
         triggers = doc.get(True, doc.get("on"))
         assert triggers["push"]["branches"] == ["main"]
