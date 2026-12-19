@@ -13,7 +13,8 @@ import importlib.util
 import io
 import json
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -219,3 +220,147 @@ class TestNoAuthFlow:
         assert v.main(["--auth"]) == 4
         assert "sk-do-not-print" not in out.getvalue()
         assert "***" in out.getvalue()
+
+
+# ── 带 Key 的检查（龙虎榜 / 全市场快照 / 全市场数据导出）────────────────────────
+# 这三项决定「龙虎榜观察」「全市场趋势研究」走哪条数据路径；响应形状取自对方接口文档的示例。
+
+
+def _today_bj():
+    return datetime.now(v.BJ).date()
+
+
+def _ms(day, hour=0):
+    return int(datetime(day.year, day.month, day.day, hour, tzinfo=v.BJ).timestamp() * 1000)
+
+
+def _last_weekdays(n):
+    out, day = [], _today_bj()
+    while len(out) < n:
+        if day.weekday() < 5:
+            out.append(day)
+        day -= timedelta(days=1)
+    return list(reversed(out))
+
+
+def _auth_responses(dump_denied=False):
+    now_ms = int(time.time() * 1000)
+    ok = lambda data: json.dumps({"code": 0, "message": "success", "request_id": "r", "data": data}).encode()
+    days = _last_weekdays(3)
+    return [
+        (200, (FIXTURES / "hithink_noauth_snapshot.json").read_bytes()),
+        (200, (FIXTURES / "hithink_badauth_snapshot.json").read_bytes()),
+        (200, ok({"item": [{"thscode": "510300.SH", "ticker": "510300", "asset_type": "fund-etf"}]})),
+        (200, ok({"item": [{"thscode": "110022.OF", "ticker": "110022", "asset_type": "fund-otc"}]})),
+        (200, ok({"timestamp": now_ms, "item": [
+            {"thscode": "510300.SH", "ticker": "510300", "last_price": 4.753, "turnover": 1.0e10},
+            {"thscode": "159915.SZ", "ticker": "159915", "last_price": 2.1, "turnover": 5.0e10}]})),
+        (200, ok({"interval": "1d", "item": [
+            {"thscode": "510300.SH", "item": [{"date_ms": _ms(d), "turnover": 3.6e9} for d in days]
+             + [{"date_ms": _ms(_today_bj()), "turnover": 2.7e9}]},
+            {"thscode": "159915.SZ", "item": [{"date_ms": _ms(d), "turnover": 7.0e9} for d in days]}]})),
+        (200, ok({"item": [{"date_ms": _ms(d), "date": d.strftime("%Y%m%d")} for d in days]})),
+        (200, _envelope(3001, "not found")),
+        (200, ok({"trade_date": str(_today_bj()), "stock_count": 1,
+                  "stock_items": [{"thscode": "000001.SZ", "org_net_value": 1.2e8}]})),
+        (200, ok({"trade_date": str(_today_bj()), "hot_money_items": [
+            {"name": "甲", "buying": 2.5e8, "rows": [{"thscode": "000001.SZ"}]}]})),
+        (200, ok({"total": 5400, "timestamp": now_ms, "item": [{"thscode": "600000.SH"}] * 100})),
+        (200, _envelope(2004, "no permission") if dump_denied else
+         json.dumps({"code": 0, "message": "success", "request_id": "r", "data": {
+             "presigned_url": "https://bucket.example.invalid/x.parquet?X-Amz-Credential=SECRET&Signature=SIG",
+             "presigned_url_expires_at": "2026-12-19T10:00:00Z"}}).encode()),
+    ]
+
+
+def _run_auth(fake, monkeypatch, argv, responses):
+    opener = fake(responses)
+    monkeypatch.setattr(v, "load_key", lambda: "sk-test-key")
+    monkeypatch.setattr(v, "tencent_quotes", lambda codes: {
+        "510300": {"price": 4.753, "amount": 1.0e10, "time": "20261218150003"},
+        "159915": {"price": 2.1, "amount": 5.0e10, "time": "20261218150003"}})
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    code = v.main(argv)
+    return code, opener, out.getvalue()
+
+
+class TestAuthFlow:
+    def test_full_run_passes_with_twelve_requests(self, fake, monkeypatch):
+        code, opener, out = _run_auth(fake, monkeypatch, ["--auth"], _auth_responses())
+        assert code == 0, out
+        assert len(opener.seen) == 12
+        paths = [url.split("?")[0] for url, _ in opener.seen]
+        assert "https://fuyao.aicubes.cn/api/a-share/special-data/dragon-tiger-list" in paths
+        assert "https://fuyao.aicubes.cn/api/a-share/prices/snapshot" in paths
+        assert "https://fuyao.aicubes.cn/api/dump/market-dumps/daily-k-10d/download-url" in paths
+        assert "SECRET" not in out
+        assert "[不符]" not in out                    # 汇总行里本来就有「不符 0 项」，只看逐项标记
+
+    def test_presigned_url_is_never_saved_or_printed(self, fake, monkeypatch, tmp_path):
+        fx = tmp_path / "fx"
+        code, opener, out = _run_auth(fake, monkeypatch, ["--auth", "--save-fixtures", str(fx)],
+                                      _auth_responses())
+        assert code == 0
+        saved = sorted(p.name for p in fx.iterdir())
+        assert len(saved) == 11 and not any("dump" in n for n in saved)
+        assert all("SECRET" not in p.read_text() for p in fx.iterdir())
+        assert "SECRET" not in out and "X-Amz" not in out
+
+    def test_dump_permission_denied_is_a_mismatch_not_a_crash(self, fake, monkeypatch):
+        code, opener, out = _run_auth(fake, monkeypatch, ["--auth"], _auth_responses(dump_denied=True))
+        assert code == 1
+        assert "下载权限" in out and "2004" in out
+        assert len(opener.seen) == 12          # 2004 不中止，前面的检查照常完成
+
+    def test_snapshot_page_cap_is_recorded_as_information(self, fake, monkeypatch):
+        code, _, out = _run_auth(fake, monkeypatch, ["--auth"], _auth_responses())
+        assert code == 0
+        assert "实得 100 行，代码表共 5400 只 → 每天约 54 个请求" in out
+
+    def test_hot_money_board_empty_is_reported(self, fake, monkeypatch):
+        resp = _auth_responses()
+        resp[9] = (200, json.dumps({"code": 0, "message": "success", "request_id": "r",
+                                    "data": {"trade_date": "2026-12-18", "hot_money_items": []}}).encode())
+        code, _, out = _run_auth(fake, monkeypatch, ["--auth"], resp)
+        assert code == 1 and "游资榜 code=0 且有数据" in out
+
+    def test_dump_probe_downloads_without_api_key_and_cleans_up(self, fake, monkeypatch, tmp_path):
+        class _DL(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        seen = []
+
+        def fake_urlopen(url, timeout=0):
+            seen.append(url)
+            return _DL(b"PAR1" + b"\0" * (2 * 1048576))
+
+        monkeypatch.setattr(v.request, "urlopen", fake_urlopen)
+        monkeypatch.setattr(v, "describe_parquet", lambda path: "描述")
+        monkeypatch.setattr(v.tempfile, "gettempdir", lambda: str(tmp_path))
+        code, opener, out = _run_auth(fake, monkeypatch, ["--auth", "--dump-probe"], _auth_responses())
+        assert code == 0, out
+        assert len(seen) == 1 and "X-Amz-Credential=SECRET" in seen[0]
+        assert seen[0].startswith("https://bucket.example.invalid/")     # 下载走另一台主机
+        assert [key for _, key in opener.seen] == (
+            [None, "invalid-key-for-contract-check"] + ["sk-test-key"] * 10)   # Key 只发往官方域名
+        assert "SECRET" not in out and "2.0 MB" in out
+        assert list(tmp_path.iterdir()) == []                              # 临时文件已删
+
+    def test_dump_probe_requires_auth(self, fake, monkeypatch, capsys):
+        monkeypatch.setattr(v, "load_key", lambda: "sk-test-key")
+        with pytest.raises(SystemExit) as e:
+            v.main(["--dump-probe"])
+        assert e.value.code == 2
+
+    def test_describe_parquet_without_libraries_says_so(self, monkeypatch, tmp_path):
+        monkeypatch.setitem(sys.modules, "duckdb", None)
+        monkeypatch.setitem(sys.modules, "pyarrow", None)
+        f = tmp_path / "x.parquet"
+        f.write_bytes(b"PAR1")
+        assert "没有 duckdb / pyarrow" in v.describe_parquet(f)
+

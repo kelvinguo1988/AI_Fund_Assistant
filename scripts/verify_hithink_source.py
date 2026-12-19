@@ -7,8 +7,13 @@
 
 用法（仓库根目录）：
     python3 scripts/verify_hithink_source.py                  # 不需要 Key 的检查（2 个请求）
-    python3 scripts/verify_hithink_source.py --auth           # 需要 Key 的对照检查（共 8 个请求）
+    python3 scripts/verify_hithink_source.py --auth           # 需要 Key 的对照检查（共 12 个请求）
     python3 scripts/verify_hithink_source.py --auth --save-fixtures tests/fixtures/hithink
+    python3 scripts/verify_hithink_source.py --auth --dump-probe   # 另外下载「近 10 个交易日全市场日K」看体积和字段
+
+带 Key 的检查覆盖：ETF 代码后缀与快照、日线批量、交易日历、错误码、龙虎榜（全部榜与游资榜）、
+全市场快照的单页上限、全市场数据导出的下载权限 —— 后三项决定「龙虎榜观察」和「全市场趋势研究」
+两个模块能走哪条数据路径（见 docs/HITHINK_BORROW_PLAN.md §3.1、§3.2）。
 
 Key 的来源（二选一；脚本不打印、不落盘）：
     环境变量 HITHINK_FINANCE_API_KEY
@@ -23,6 +28,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -134,6 +140,7 @@ class Runner:
         self.save_dir = save_dir
         self.strict_auth = False     # 鉴权检查阶段置 True：2001/2003 直接停
         self.stopped = None          # 中止后上锁：同一个进程里不再发任何请求
+        self.dump_probe = False      # --dump-probe：签名成功后顺手下载近 10 个交易日的小文件
         self.last = 0.0
         self.count = 0
         self.results = []            # [(名称, 状态, 说明)]
@@ -150,8 +157,9 @@ class Runner:
         self.stopped = (exit_code, reason)
         return Stop(exit_code, reason)
 
-    def call(self, label: str, path: str, params: dict, with_key: bool = True):
-        """发一个请求，返回 (HTTP 状态, 解析后的信封)。不重试。"""
+    def call(self, label: str, path: str, params: dict, with_key: bool = True,
+             save: bool = True):
+        """发一个请求，返回 (HTTP 状态, 解析后的信封)。不重试。save=False 用于响应里带凭据的接口。"""
         if self.stopped:
             raise Stop(self.stopped[0], "此前已中止，不再发请求：" + self.stopped[1])
         wait = self.last + MIN_GAP - time.monotonic()
@@ -181,7 +189,8 @@ class Runner:
         rid = self._mask(fld(body, "request_id"))
         print(f"  [{self.count}] {label}: HTTP {status} code={code!r} "
               f"request_id={rid} {(time.monotonic() - started) * 1000:.0f}ms")
-        self._save(label, raw)
+        if save:
+            self._save(label, raw)
         message = self._mask(fld(body, "message"))
         if status == 429 or code == 4001:
             raise self._stop(3, f"{label}：触发限流（4001 {message}）。已停止，今天请不要再跑本脚本。")
@@ -324,6 +333,115 @@ def check_auth(r: Runner) -> None:
     code = envelope_code(body)
     r.record("返回 3001（文档口径）", code == 3001, f"code={code!r} message={fld(body, 'message')!r}")
 
+    print("\n[6] 龙虎榜：全部榜与游资榜（游资分类是同花顺独有的，东财只有营业部名称）")
+    _, body = r.call("lhb_all", "/api/a-share/special-data/dragon-tiger-list", {"board_type": "all"})
+    data = fld(body, "data") or {}
+    stocks = fld(data, "stock_items") or []
+    r.record("全部榜 code=0，每只带机构净买入字段",
+             envelope_code(body) == 0 and bool(stocks)
+             and all(fld(it, "org_net_value") is not None for it in stocks),
+             f"交易日 {fld(data, 'trade_date')}，股票 {fld(data, 'stock_count')} 只，字段 "
+             f"{sorted(stocks[0]) if stocks else []}")
+    _, body = r.call("lhb_hot_money", "/api/a-share/special-data/dragon-tiger-list",
+                     {"board_type": "hot_money"})
+    data = fld(body, "data") or {}
+    seats = fld(data, "hot_money_items") or []
+    r.record("游资榜 code=0 且有数据", envelope_code(body) == 0 and bool(seats),
+             f"交易日 {fld(data, 'trade_date')}，游资 {len(seats)} 个，code={envelope_code(body)!r}")
+    if seats:
+        top = sorted(seats, key=lambda x: -(fld(x, "buying") or 0))[:5]
+        r.record("游资榜字段齐全（name / buying / rows）",
+                 all(fld(x, "name") and fld(x, "buying") is not None
+                     and fld(x, "rows") is not None for x in top),
+                 "净买入前 5：" + "、".join(
+                     f"{fld(x, 'name')} {fld(x, 'buying') / 1e8:+.2f} 亿" for x in top))
+
+    print("\n[7] 全市场快照：单页上限（不用数据导出时，每天要发多少请求）")
+    _, body = r.call("a_share_snapshot", "/api/a-share/prices/snapshot",
+                     {"limit": 1000, "offset": 0})
+    data = fld(body, "data") or {}
+    got, total = len(data_items(body)), fld(data, "total")
+    if not got:
+        r.record("全市场快照可用", False,
+                 f"code={envelope_code(body)!r} message={fld(body, 'message')!r}")
+    else:
+        r.record("全市场快照可用", True, "")
+        pages = -(-total // got) if isinstance(total, int) and total else None
+        stamp = fld(data, "timestamp")
+        r.record("请求 limit=1000 的实际返回行数（只记录）", "info",
+                 f"实得 {got} 行，代码表共 {total} 只 → 每天约 {pages} 个请求；数据时间 "
+                 f"{ms_to_bj(stamp) if isinstance(stamp, (int, float)) else stamp}")
+
+    print("\n[8] 全市场数据下载权限（只取签名，不下载；预签名地址不打印、不保存）")
+    _, body = r.call("dump_sign", "/api/dump/market-dumps/daily-k-10d/download-url", {},
+                     save=False)
+    data = fld(body, "data") or {}
+    if isinstance(fld(data, "presigned_url"), str) and fld(data, "presigned_url"):
+        r.record("最近 10 个交易日全市场日K：有下载权限", True,
+                 f"过期时间 {fld(data, 'presigned_url_expires_at')}")
+    else:
+        r.record("最近 10 个交易日全市场日K：有下载权限", False,
+                 f"code={envelope_code(body)!r} message={fld(body, 'message')!r}")
+    if r.dump_probe:
+        probe_dump(r, fld(data, "presigned_url"))
+
+
+def probe_dump(r: Runner, url) -> None:
+    """--dump-probe：把「近 10 个交易日」的小文件下载到临时文件，只报告体积、行数和字段。
+
+    预签名地址相当于一把短期钥匙：只放在本地变量里，不打印、不写文件；下载时不带 API Key。
+    """
+    if not (isinstance(url, str) and url.startswith("http")):
+        r.record("下载近 10 个交易日文件", None, "没有拿到预签名地址，跳过")
+        return
+    tmp = Path(tempfile.gettempdir()) / "aifa_dump_probe.parquet"
+    try:
+        with request.urlopen(url, timeout=120) as resp:      # 不带任何自定义请求头
+            size = 0
+            with open(tmp, "wb") as fh:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    fh.write(chunk)
+        r.record("下载近 10 个交易日文件", size > 0, f"{size / 1048576:.1f} MB")
+        if size:
+            r.record("近 10 个交易日文件的行数与字段", "info", describe_parquet(tmp))
+    except Exception as e:
+        r.record("下载近 10 个交易日文件", False,
+                 r._mask(f"{type(e).__name__}: {e}").replace(url, "***")[:160])
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def describe_parquet(path: Path) -> str:
+    """本机装了 duckdb 或 pyarrow 就读行数和字段；都没装就说明一下，不算失败。"""
+    try:
+        import duckdb
+        con = duckdb.connect()
+        rows = con.execute("SELECT count(*) FROM read_parquet(?)", [str(path)]).fetchone()[0]
+        cols = [c[0] for c in con.execute(
+            "DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]).fetchall()]
+        note = f"{rows} 行，字段 {cols}"
+        if "date_ms" in cols:
+            lo, hi = con.execute(
+                "SELECT min(date_ms), max(date_ms) FROM read_parquet(?)", [str(path)]).fetchone()
+            note += f"，日期 {ms_to_bj(lo)[:10]} ~ {ms_to_bj(hi)[:10]}"
+        return note + "（duckdb 读取）"
+    except ImportError:
+        pass
+    except Exception as e:
+        return f"duckdb 读取失败：{type(e).__name__}"
+    try:
+        import pyarrow.parquet as pq
+        meta = pq.read_metadata(str(path))
+        return f"{meta.num_rows} 行，字段 {pq.read_schema(str(path)).names}（pyarrow 读取）"
+    except ImportError:
+        return "本机没有 duckdb / pyarrow，只报体积（文档口径约 25 万行）"
+    except Exception as e:
+        return f"pyarrow 读取失败：{type(e).__name__}"
+
 
 def report(r: Runner) -> None:
     print("\n结果")
@@ -338,7 +456,11 @@ def main(argv=None) -> int:
     parser.add_argument("--auth", action="store_true", help="运行需要 Key 的对照检查")
     parser.add_argument("--save-fixtures", type=Path, default=None,
                         help="把响应体存成离线测试夹具（不含 Key）")
+    parser.add_argument("--dump-probe", action="store_true",
+                        help="需配合 --auth：下载「近 10 个交易日全市场日K」看体积和字段（多 1 次下载）")
     args = parser.parse_args(argv)
+    if args.dump_probe and not args.auth:
+        parser.error("--dump-probe 需要配合 --auth")
     key = load_key()
     if args.auth and not key:
         print("没有找到 Key。二选一：\n"
@@ -347,7 +469,8 @@ def main(argv=None) -> int:
               "不要把 Key 写进 .env、仓库或聊天记录。")
         return 2
     runner = Runner(key, args.save_fixtures)
-    total = 8 if args.auth else 2
+    runner.dump_probe = args.dump_probe
+    total = 12 if args.auth else 2
     print(f"目标 {BASE}；请求串行，间隔 ≥ {MIN_GAP:.0f}s；不重试；计划发 {total} 个请求")
     try:
         check_no_auth(runner)
