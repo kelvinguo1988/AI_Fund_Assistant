@@ -95,7 +95,7 @@ SORTED="$TMPDIR_P/sorted"
 sort -t"$TAB" -k1,1 -k4,4r -k2,2r "$CAND" > "$SORTED"
 
 # ── 逐条判断 ────────────────────────────────────────────────────────────
-REMOVED=0; SKIPPED_IN_USE=0; KEPT=0
+REMOVED=0; SKIPPED_IN_USE=0; SKIPPED_NAMED=0; KEPT=0
 CUR_REPO=""; N=0
 KEEP_FILE="$TMPDIR_P/keep"
 : > "$KEEP_FILE"
@@ -115,6 +115,21 @@ while IFS="$TAB" read -r repo tag id epoch; do
         printf '%s\t%s\t%s\n' "$repo" "$tag" "$id" >> "$KEEP_FILE"
         continue
     fi
+
+    # 规则 2b：只删「机器打的」tag（commit 短哈希 / latest）。
+    # 手工命名的 tag（rollback_20261213、pagefix、22ef455-fix）是人有意留的
+    # 回滚锚点，按「最近 KEEP 个」数着删会把它当成旧版本删掉 —— 2026-12-19
+    # 在 NAS 上 dry-run 实测会删掉 rollback_20261213，这才加的这条。
+    case "$tag" in
+        latest) ;;
+        *)
+            if ! printf '%s' "$tag" | grep -qE '^[0-9a-f]{7,40}$'; then
+                info "跳过手工命名 tag $repo:$tag（不是构建哈希）"
+                SKIPPED_NAMED=$((SKIPPED_NAMED + 1))
+                continue
+            fi
+            ;;
+    esac
 
     # 规则 2：在用的一律跳过（即使超出 KEEP）
     if is_in_use "$id"; then
@@ -151,7 +166,7 @@ if [ "$DRY_RUN" != "1" ]; then
 fi
 
 printf "\n"
-ok "清理完成：删除 $REMOVED 个，保留 $KEPT 个，跳过在用 $SKIPPED_IN_USE 个（每个镜像保留最近 $KEEP 个版本）"
+ok "清理完成：删除 $REMOVED 个，保留 $KEPT 个，跳过在用 $SKIPPED_IN_USE 个，跳过手工命名 $SKIPPED_NAMED 个（每个镜像保留最近 $KEEP 个版本）"
 if [ "$DRY_RUN" = "1" ]; then
     warn "这是 dry-run，未实际删除。去掉 DRY_RUN=1 才会生效"
 fi

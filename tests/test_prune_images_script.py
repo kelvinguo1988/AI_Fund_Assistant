@@ -81,6 +81,17 @@ class TestSafetyInvariants:
         """<none> tag 交给 image prune，不用 rmi（rmi <none> 会失败）"""
         assert '[ "$tag" = "<none>" ] && continue' in src
 
+    def test_keeps_hand_named_tags(self, src):
+        """手工命名的 tag 是回滚锚点，不能按「最近 N 个」数着删
+
+        2026-12-19 在 NAS 上 dry-run 实测：修好仓库名匹配后，脚本会把
+        rollback_20261213 当成旧版本删掉。只认 commit 哈希与 latest。
+        """
+        assert "SKIPPED_NAMED" in src
+        assert "不是构建哈希" in src
+        # 判定正则必须是「7~40 位十六进制」，否则 pagefix 这类名字会被当成哈希
+        assert "'^[0-9a-f]{7,40}$'" in src
+
 
 class TestCompatibility:
     def test_posix_only_no_bash4_features(self, src):
