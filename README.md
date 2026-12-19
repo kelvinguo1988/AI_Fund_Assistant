@@ -260,12 +260,14 @@ cd frontend && npx tsc --noEmit && npm run build
 - 数据源三级降级：天天基金官方估值 → 持仓自算（季报 top10 × 个股实时行情，东财→腾讯→新浪）→ ETF 直接行情。任一源故障自动切换，互不影响。
 - 口径提醒：估值为盘中参考（日均误差 0.5~1pp、方向命中 75~90%），**不能当净值用**；所有信号计算基于收盘净值的**分红复权序列**（见「因子评分体系」的净值口径）。
 - 「大盘估值分位」卡片显示沪深300 PE 的**近10年**分位与参与计算的历史样本数（月频主源≈120 点，日频降级源≈2400 点，两者置信度不同，必须随行展示）。
+- **市场宽度与流动性**（2026-12-19）：上涨占比、站上 20/60 日线三条线（120 个交易日）+ 强势股 / 新高新低 + 前 10% 成交集中度与 ≥10 亿、≥1 亿家数 + 7 个指数 1 日对照。数据来自本地 DuckDB 面板，**不是实时行情**，标题旁始终显示数据日期与落后交易日数；首次使用点「增量」取最近几日，或做一次全量导入。只描述市场环境，不构成投资建议。
+- **龙虎榜**（2026-12-19）：最新交易日的机构 / 游资净额对比、上榜家数、5 日累计、净买前 10；「展开三个视角」可按全部榜 / 机构榜 / 游资榜切换，点一只股票看机构买卖明细。只反映上榜股票的席位交易，不代表机构整体动向，不构成投资建议，也不进任何因子。
 
 ### 3. 分析与定时推送（/schedule）
 
 - **手动分析**：仪表盘「触发分析」按钮，SSE 流式逐只推送进度与结果。
 - **定时自动分析**：/schedule 页新建调度（cron 或每日时点）+ 选择推送渠道，A 股交易日自动执行（节假日闸门），结果推送飞书。
-- **任务类型**：调度支持三种——`analysis_push` 分析推送（全量多因子分析 + 按报告配置推送，默认）、`ai_daily_brief` AI 每日简报（不跑全量分析，Agent 解读信号概况/调仓摘要/市场环境生成简报并推送，需已配置 AI Key）与 `etf_volume_brief` ETF 量能推送（交易日 14:00 把监控清单里宽基 ETF 的成交额与量能倍数推到飞书，清单和阈值在「ETF 量能」页维护，见第 8 节）。
+- **任务类型**：调度支持四种——`analysis_push` 分析推送（全量多因子分析 + 按报告配置推送，默认）、`ai_daily_brief` AI 每日简报（不跑全量分析，Agent 解读信号概况/调仓摘要/市场环境生成简报并推送，需已配置 AI Key）、`etf_volume_brief` ETF 量能推送（交易日 14:00 把监控清单里宽基 ETF 的成交额与量能倍数推到飞书，清单和阈值在「ETF 量能」页维护，见第 8 节）与 `market_breadth_update` 全市场趋势增量（交易日 12:30 / 20:30 各跑一次、不推送，只更新本地面板，见第 2 节的「市场宽度与流动性」）。
 - **当日熔断防封禁**：同一计划当日连续失败 3 次即停止当天后续重跑（跨日自动清零）并写入错误告警 —— 小时级 cron 在数据源被风控时原本会一天补跑十几轮全量分析，越重试越容易被封。启动时同样先预热市场缓存再拉起调度器，避免两拨行情源同时打外部接口。
 - 推送内容跟随「报告配置」勾选项（含「前十大持仓涨跌」，推送时自动附带 top10 实时涨跌表格与持仓加权涨跌）。
 
@@ -464,7 +466,9 @@ Skill 是一段可启停的**系统提示词扩展包**，用于给 AI 对话注
 | `/api/analysis/trigger` | POST | 手动触发分析（同步返回全部结果） |
 | `/api/analysis/trigger-stream` | POST | 手动触发分析（SSE 流式推送，逐块返回结果） |
 | `/api/analysis/refresh-summary` | POST | 后台刷新行情缓存数据（资金流 + 板块排行 + 涨跌分布 + 成交额） |
-| `/api/analysis/export` / `import` | GET/POST | 历史报告导出备份 / 恢复导入（JSON，含全部因子评分与信号） |
+| `/api/analysis/export` | GET | 历史报告导出备份（JSON，含全部因子评分与信号） |
+| `/api/analysis/import` | POST | 历史报告恢复导入（与 export 配套） |
+| `/api/analysis/count` | GET | 历史报告条数（分页组件用） |
 | `/api/analysis/market-regime` | GET | 市场环境快照（PE 分位 / 涨跌家数比 / 两融 7 日变化） |
 | `/api/analysis/compare` | GET | 基金 PK（2~10 只：双窗口年化/回撤/夏普 + Beta/Alpha/信息比率 + 规模与机构占比） |
 | `/api/analysis/advice-eval` | POST | 回填到期建议的实际表现并尝试阈值校准（每周六 01:00 自动跑，无到期样本时 0 请求；这里的手动入口同一条链） |
@@ -484,6 +488,7 @@ Skill 是一段可启停的**系统提示词扩展包**，用于给 AI 对话注
 | `/api/analysis/advice-hit-mode` | GET/PUT | 命中口径读写：`excess`=相对沪深300超额（默认）/ `abs`=绝对涨跌旧口径（Q7 回滚键，只影响此后回填；QDII/债券/商品的 `benchmark_kind=abs` 由代码档位单独决定，不受该开关影响） |
 | `/api/backtest/{id}` | GET | 信号回测（含有效性评分） |
 | `/api/factors` | GET/POST | 因子列表 / 新建；配套 `/api/factors/{id}` PUT 编辑 / DELETE 删除（两者对不存在的 id 一律 404。删除**不校验权重**：直接删掉一个还带权重的 active 因子会让总权重从 8.3 往下掉，而阈值按 `total_weight / threshold_ref_total_weight` 等比折算 ⇒ 门槛跟着缩，等于变相放宽信号。要下线一个因子先把权重置 0 或停用（加权只读 `status="active"` 的因子，停用即置 `disabled`） |
+| `/api/factors/{id}` | PUT/DELETE | 因子编辑 / 删除（与上方 `/api/factors` 配套，规则见那一行） |
 | `/api/factors/export` | GET | 因子导出 JSON |
 | `/api/factors/import` | POST | 因子导入 JSON |
 | `/api/report-config` | GET/PUT | 报告配置项（19 项开关。分组口径两处不一致，改配置前要知道：报告引擎文档串按 5 基金 + 9 市场，推送侧 `push_service.FUND_ITEMS/MARKET_ITEMS` 按 7 基金（多 `top10_change`/`fund_daily_change`）+ 12 市场（多 `fund_realtime_top10`/`market_temperature`/`us_market_timing`）——同一项在两份清单里的维度归属可以不同） |
@@ -511,17 +516,32 @@ Skill 是一段可启停的**系统提示词扩展包**，用于给 AI 对话注
 | `/api/positions` | GET/POST | 我的持仓列表 / 建仓 |
 | `/api/positions/{id}` | PUT/DELETE | 编辑 / 删除持仓 |
 | `/api/positions/import-csv` | POST | 支付宝/天天基金 CSV 批量导入（表头别名识别、池外代码逐行跳过） |
-| `/api/push-channels` | GET/POST | 推送渠道列表 / 新建；配套 `/api/push-channels/{id}` PUT/DELETE、`/{id}/test` POST 发一条测试消息 |
-| `/api/schedules` | GET/POST | 调度计划列表 / 新建；配套 `/api/schedules/{id}` PUT/DELETE |
-| `/api/system` | GET/PUT | 系统配置（AI 开关、模型、API Key） |
+| `/api/push-channels` | GET/POST | 推送渠道列表 / 新建 |
+| `/api/push-channels/{id}` | PUT/DELETE | 推送渠道编辑 / 删除 |
+| `/api/push-channels/{id}/test` | POST | 给该渠道发一条测试消息 |
+| `/api/schedules` | GET/POST | 调度计划列表 / 新建 |
+| `/api/schedules/{id}` | PUT/DELETE | 调度计划编辑 / 删除（改完自动重排定时任务） |
+| `/api/system` | GET/PUT | 系统配置（AI 开关、模型、API Key；同花顺 Key 写 `hithink_api_key`，读取只回 `hithink_key_set` 布尔值） |
+| `/api/system/ai-credential-status` | GET | AI 凭证状态（模型是否配了 Key、来源），系统设置页加载时用 |
 | `/api/system/scoring-config` | GET/PUT | 评分阈值配置 |
 | `/api/system/quality-config` | GET/PUT | 质量过滤参数配置（**API 元数据** 49 个数值参数分 10 组：前置否决棺材钉/心电图/清盘、净值新鲜度、因子修正、动态阈值、市场环境阈值、持有期与赎回费、固定偏置、影子口径2C；含场外申购降级开关与市场三因子适用范围开关 `market_factors_a_share_only`。页面按 `CATEGORY_ORDER` 只渲染 9 组，「影子口径2C」与非数值型键（list 型 `redemption_fee_ladder`、dict 型 `redemption_fee_ladders`）都不在页面上，需经 `quality_filter_config` JSON 覆盖） |
-| `/api/system/error-logs` | GET/DELETE | 错误日志查询（分类/模块筛选）/ 清空；配套 `/error-logs/count` 未读徽标、`/error-logs/download` 下载、`POST /error-logs` 前端异常上报 |
+| `/api/system/error-logs` | GET/POST/DELETE | 错误日志查询（分类/模块筛选）/ 前端异常上报 / 清空 |
+| `/api/system/error-logs/count` | GET | 未读错误日志数（顶栏铃铛徽标） |
+| `/api/system/error-logs/download` | GET | 导出错误日志（纯文本） |
 | `/api/system/feature-flags` | GET/PUT | 提示功能开关（「场内提示与扫描」「场外提示与高低估」，关闭即停发对应数据源请求） |
-| `/api/system/index-valuations` | GET | 宽基指数高低估分位卡片（该指数 PE 在乐咕**月频全历史序列**的分位 + 样本月点数；`?force=true` 突破 1h 缓存）；配套 `/api/system/market-temperature` GET 中证800 市场温度计（PE+PB 滚动 10 年分位 → 参考权益仓位 + 五档行动参考 + 分档历史证据，同样 `?force=`，**只读展示用，不产出基金级信号**） |
+| `/api/system/index-valuations` | GET | 宽基指数高低估分位卡片（该指数 PE 在乐咕**月频全历史序列**的分位 + 样本月点数；`?force=true` 突破 1h 缓存） |
+| `/api/system/market-temperature` | GET | 中证800 市场温度计（PE+PB 滚动 10 年分位 → 参考权益仓位 + 五档行动参考 + 分档历史证据，同样 `?force=`，**只读展示用，不产出基金级信号**） |
 | `/api/system/us-market-timing` | GET | 美股择时风险面板（标普500 + 纳斯达克100：**本月动作 `action`（做什么/恢复条件/别做）+ `next_check`（下一月末复核）** + 美元价月末点 vs MA12/MA18 的趋势档 + VIX 水平与方向 + 逆向加仓提示 + 防御的历史代价；动作是月频节奏规则，同样 `?force=` 突破 1h 缓存，**只读展示用，不产出权益比例**；VIX 境外源失败时自动降级为只报趋势） |
+| `/api/system/hithink-test` | POST | 同花顺 Key 测试连接（1 个请求，服务端 10 秒冷却；不设置冷却/熔断状态） |
 | `/api/system/connectivity` | GET | 数据源连通性测试（主动打一次外部接口，注意别在冷却期反复点） |
 | `/api/system/data-source-health` | GET | 数据源运行时健康快照（冷却/降级/调度器当日熔断/缓存新鲜度，零网络请求） |
+| `/api/market/dragon-tiger` | GET | 龙虎榜日度序列与最新一天明细（`days=1..250`，零上游请求读 KV；`refresh=true` 先补数再返回，受 60 秒冷却） |
+| `/api/market/dragon-tiger/refresh` | POST | 手动补数：只请求缺的交易日，每交易日 2 个上游请求，冷却 60 秒 |
+| `/api/market/dragon-tiger/stock` | GET | 个股机构买卖明细下钻（`?thscode=002407.SZ&day=YYYY-MM-DD`，当天缓存） |
+| `/api/market/breadth` | GET | 市场宽度序列 + 最新一天分层明细 + 指数对照（`days=1..1200`，零上游请求，只读本地 DuckDB） |
+| `/api/market/breadth/status` | GET | 面板数据日期 / 落后交易日数 / 最近一次导入 / 是否导入中 / 八条 SQL 质量检查 |
+| `/api/market/breadth/import` | POST | 首次全量导入（后台任务，409=已有导入在跑） |
+| `/api/market/breadth/refresh` | POST | 手动增量（交易日历闸门 + 冷却 60 秒；失败原因原样返回给页面） |
 | `/api/holiday` | GET | 查看已同步的调休/节假日日历（`?year=2026`） |
 | `/api/holiday/config` | GET/PUT | 调休同步配置（同步地址 / 自动同步时间 / 开关 / 最近同步时间） |
 | `/api/holiday/sync` | POST | 后台手动同步调休日历（不受自动开关限制，可指定 year/url） |
@@ -546,7 +566,7 @@ ETF 快照（fund_realtime_service）    东财全市场 → 腾讯按需 / 腾�
 
 雪球的凭证是匿名 token，客户端在 `backend/data_sources/xueqiu_source.py`：请求串行、相邻间隔 0.3~0.8s、任一请求失败后冷却 600s。雪球只做降级，**不参与基金池分析的数据链**。
 
-**同花顺金融数据（官方接口，设计待确认，尚未接入任何链路）**：借哪些、怎么接、怎么测，见 `docs/HITHINK_BORROW_PLAN.md`，重点两项是龙虎榜机构与游资观察、全市场趋势研究，数据都取自同花顺接口。接入前的验证脚本是 `scripts/verify_hithink_source.py`：不带 Key 只查连通性和错误契约（2 个请求）；`--auth` 做 17 个请求的对照检查（ETF、龙虎榜、全市场数据导出的权限与文件体积、A 股代码表、指数日线、全市场快照；Key 取自环境变量 `HITHINK_FINANCE_API_KEY` 或 `~/.config/hithink-finance/credentials.env`，脚本不打印、不落盘）。全程串行、不重试，遇到限流立即停。
+**同花顺金融数据（官方接口，2026-12-19 起接入两项）**：调用模块 `backend/data_sources/hithink_source.py`（`X-api-key`、串行限速、冷却与日限额熔断）。已接入的只有**龙虎榜机构与游资观察**（`dragon_tiger_service`，KV 存放）和**全市场趋势研究**（`market_panel` + `market_breadth_service`，本地 DuckDB 面板）两项；ETF 量能的同花顺影子/优选模式、基金池数据仍后置，详见 `docs/HITHINK_BORROW_PLAN.md`。Key 只在「系统设置」页填写（存 `system_config`，读取只回布尔）或放进用户级凭据文件 `~/.config/hithink-finance/credentials.env`，**不写 `.env`、不进仓库、不进日志**；预签名下载地址只留内存。接入前的验证脚本是 `scripts/verify_hithink_source.py`：不带 Key 只查连通性和错误契约（2 个请求）；`--auth` 做 17 个请求的对照检查（ETF、龙虎榜、全市场数据导出的权限与文件体积、A 股代码表、指数日线、全市场快照；Key 取自环境变量 `HITHINK_FINANCE_API_KEY` 或上述凭据文件，脚本不打印、不落盘）。全程串行、不重试，遇到限流立即停。
 
 任一源连续失败后降级，冷却期满（`_RECOVERY_COOLDOWN` = 5 分钟）由 `adapter.probe()` 决定复原还是继续冷却（探测未通过则重新计时，不会一到点就撞回被封接口）。
 
@@ -575,6 +595,7 @@ ETF 快照（fund_realtime_service）    东财全市场 → 腾讯按需 / 腾�
 | `JOINQUANT_USER` | 否 | — | 聚宽账号（备用数据源） |
 | `JOINQUANT_PASSWORD` | 否 | — | 聚宽密码 |
 | `XUEQIU_A_TOKEN` | 否 | — | 雪球降级源的可选凭证：留空用首页下发的匿名 token；匿名 token 被风控时在部署侧带一个自己的 `xq_a_token` |
+| `HITHINK_FINANCE_API_KEY` | 否 | — | 同花顺金融数据的**只读覆盖**：仅当界面里没配 Key 时使用；主入口是「系统设置」页（存 `system_config`）。不提交进仓库 |
 
 > AI 模型/API Key 通过 Web 界面「系统设置」配置（存 system_config 表）；飞书 Webhook 及签名通过「推送配置」渠道管理——三者均**不再从 .env 读取**（旧 `DEFAULT_AI_MODEL` / `DEFAULT_AI_BASE_URL` / `FEISHU_WEBHOOK_URL` / `FEISHU_WEBHOOK_SECRET` 已移除）。时区由 docker-compose 的 `TZ=Asia/Shanghai` 注入。完整项见 `.env.example`。
 

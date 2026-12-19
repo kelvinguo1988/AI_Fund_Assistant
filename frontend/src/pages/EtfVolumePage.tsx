@@ -51,7 +51,8 @@ import {
 } from '../api/etfVolume';
 import { pushApi } from '../api/push';
 import { scheduleApi } from '../api/schedule';
-import type { PushChannelOut } from '../types';
+import { systemApi } from '../api/system';
+import type { DataQualityResult, PushChannelOut } from '../types';
 
 const GROUPS = ['沪深300', '中证500', '中证1000', '上证50', '创业板', '科创50', '其他'];
 const PREVIEW_COOLDOWN = 60;
@@ -87,6 +88,8 @@ const EtfVolumePage: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [drafts, setDrafts] = useState({ high_x: '', low_x: '', surge_x: '', notable_x: '', extreme_x: '' });
   const [snack, setSnack] = useState<Snack>({ open: false, message: '', severity: 'success' });
+  /** 值级数据质量检查（2026-12-19，M6）：只取 error 级，warn/info 留给健康面板 */
+  const [qualityErrors, setQualityErrors] = useState<DataQualityResult[]>([]);
 
   const show = (message: string, severity: Snack['severity'] = 'success') => setSnack({ open: true, message, severity });
 
@@ -104,6 +107,15 @@ const EtfVolumePage: React.FC = () => {
       setChannels(ch.data ?? []);
     } catch (e) {
       setLoadError(errMsg(e, '加载失败'));
+    }
+    // 质量检查是附加信息：取不到不影响页面主体
+    try {
+      const health = await systemApi.getDataSourceHealth();
+      const checks = health.data?.quality?.checks ?? [];
+      setQualityErrors(checks.filter((c) => !c.ok && c.severity === 'error'
+        && c.check.startsWith('etf_volume.')));
+    } catch {
+      setQualityErrors([]);
     }
   }, []);
 
@@ -261,6 +273,14 @@ const EtfVolumePage: React.FC = () => {
 
       {loadError && <Alert severity="error" sx={{ mb: 2 }}>{loadError}</Alert>}
 
+      {/* 值级数据质量检查：只有 error 级才在页面上提示（warn/info 见系统设置的健康面板） */}
+      {qualityErrors.length > 0 && (
+        <Alert severity="error" sx={{ mb: 2 }}>
+          历史数据有 {qualityErrors.length} 项检查未通过，量能倍数可能不可信：
+          {qualityErrors.map((c) => `${c.check}${c.detail ? `（${c.detail}）` : ''}`).join('；')}
+        </Alert>
+      )}
+
       {/* ── 操作区：预览 / 推送 / 定时任务 ── */}
       <Card sx={{ mb: 3 }}>
         <CardContent>
@@ -386,6 +406,14 @@ const EtfVolumePage: React.FC = () => {
                         <TableCell align="right">{i.base == null ? '—' : fmtYi(i.base)}</TableCell>
                         <TableCell align="right">
                           <Chip size="small" color={flagColor(i.flag)} variant={i.flag ? 'filled' : 'outlined'} label={fmtX(i.mult)} />
+                          {/* 基准缺交易日：保留数字并标注（带标注的数字比没有数字有用） */}
+                          {(i.base_gap_days ?? 0) >= 1 && (
+                            <Tooltip title={`近 20 个交易日均值的最后一天是 ${i.base_end ?? '—'}，其后还有 ${i.base_gap_days} 个交易日没有日线。倍数照常算，但基准整体偏旧。`}>
+                              <Typography variant="caption" sx={{ display: 'block', color: 'warning.dark', fontSize: '0.68rem' }}>
+                                基准缺 {i.base_gap_days} 日
+                              </Typography>
+                            </Tooltip>
+                          )}
                         </TableCell>
                         <TableCell align="right" sx={{ color: (i.pct ?? 0) >= 0 ? 'error.main' : 'success.main' }}>{fmtPct(i.pct)}</TableCell>
                         <TableCell align="right">{i.share == null ? '—' : `${(i.share * 100).toFixed(0)}%`}</TableCell>
@@ -400,6 +428,13 @@ const EtfVolumePage: React.FC = () => {
                   {snap.missing.no_quote.length > 0 && ` 未取到行情：${snap.missing.no_quote.join('、')}。`}
                   {snap.missing.no_base.length > 0 && ` 日线不足 10 个交易日：${snap.missing.no_base.join('、')}。`}
                   {snap.missing.no_share.length > 0 && ` 尚未开盘：${snap.missing.no_share.join('、')}。`}
+                </Alert>
+              )}
+              {/* 基准末点缺交易日：日线源停摆时倍数照常算得出来，只是基准偏旧 */}
+              {(snap.missing.stale_base?.length ?? 0) > 0 && (
+                <Alert severity="warning" sx={{ mb: 1.5 }}>
+                  基准偏旧（日线源最近几天没有数据，倍数保留但请对照看）：
+                  {snap.missing.stale_base!.map((s) => `${s.name} 截至 ${s.base_end ?? '—'}（缺 ${s.gap_days} 个交易日）`).join('；')}。
                 </Alert>
               )}
               {snap.card && (

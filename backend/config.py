@@ -66,6 +66,9 @@ class Settings:
     # 雪球降级源的可选凭证：留空用首页下发的匿名 token；匿名 token 被风控时
     # 由使用者在部署侧带一个自己的 xq_a_token（只读这个环境变量，不改 .env）
     XUEQIU_A_TOKEN: str = os.getenv("XUEQIU_A_TOKEN", "")
+    # 同花顺金融数据（2026-12-19）：Key 的主入口是系统设置页（存 system_config），
+    # 这里只是只读的环境变量覆盖（配置为空时才用）。不改 .env 也不打印。
+    HITHINK_FINANCE_API_KEY: str = os.getenv("HITHINK_FINANCE_API_KEY", "")
 
     # 评分阈值走 system_config 表（原 DEFAULT_BUY/SELL_THRESHOLD 常量从未被读取，已删）
 

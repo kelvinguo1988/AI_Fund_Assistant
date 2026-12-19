@@ -36,12 +36,14 @@ const TASK_TYPE_LABELS: Record<ScheduleTaskType, string> = {
   analysis_push: '分析推送',
   ai_daily_brief: 'AI 每日简报',
   etf_volume_brief: 'ETF 量能推送',
+  market_breadth_update: '全市场趋势增量',
 };
 
-const TASK_TYPE_STYLE: Record<ScheduleTaskType, { color: 'default' | 'secondary' | 'warning'; filled: boolean }> = {
+const TASK_TYPE_STYLE: Record<ScheduleTaskType, { color: 'default' | 'secondary' | 'warning' | 'info'; filled: boolean }> = {
   analysis_push: { color: 'default', filled: false },
   ai_daily_brief: { color: 'secondary', filled: true },
   etf_volume_brief: { color: 'warning', filled: true },
+  market_breadth_update: { color: 'info', filled: true },
 };
 
 const TASK_TYPE_HINTS: Record<ScheduleTaskType, string> = {
@@ -49,6 +51,8 @@ const TASK_TYPE_HINTS: Record<ScheduleTaskType, string> = {
   ai_daily_brief: 'AI 每日简报：不跑全量分析，Agent 解读信号概况/调仓摘要/市场环境生成简报并推送（需已配置 AI Key；失败静默）',
   etf_volume_brief: 'ETF 量能推送：交易日 14:00 把监控清单里宽基 ETF 的成交额与量能倍数推到飞书'
     + '（清单和阈值在「ETF 量能」页维护；不跑全量分析，失败静默）',
+  market_breadth_update: '全市场趋势增量：交易日 12:30 与 20:30 各跑一次（不推送），'
+    + '把同花顺近 10 个交易日的增量文件写进本地面板并重算市场宽度；当天已有数据就跳过第二次',
 };
 
 const SchedulePlan: React.FC = () => {

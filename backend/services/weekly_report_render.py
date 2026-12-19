@@ -420,7 +420,7 @@ def render_sectors(facts: dict) -> str:
 
 
 def render_sentiment_valuation(facts: dict) -> str:
-    """情绪与估值：一行指标（涨停 / 接力 / 全A PB 及分位）"""
+    """情绪与估值：一行指标（涨停 / 接力 / 全A PB 及分位）+ 龙虎榜一行"""
     sent, val = facts.get("sentiment") or {}, facts.get("valuation") or {}
     cols: list[tuple[str, str]] = []
     if sent.get("limit_up_count") is not None:
@@ -433,11 +433,51 @@ def render_sentiment_valuation(facts: dict) -> str:
         cols.append(("PB 全历史分位", f'{val["pb_pct_all"]:.1f}%'))
     if val.get("pb_pct_10y") is not None:
         cols.append(("PB 近 10 年分位", f'{val["pb_pct_10y"]:.1f}%'))
-    if not cols:
+    body = ""
+    if cols:
+        head = "".join(f'<th>{esc(label)}</th>' for label, _ in cols)
+        row = "".join(f'<td class="num">{html}</td>' for _, html in cols)
+        body = f'<table><tr>{head}</tr><tr>{row}</tr></table>'
+    # 龙虎榜一行（2026-12-19）：只反映上榜股票的席位交易，不代表机构整体动向
+    line = (facts.get("lhb") or {}).get("line") if isinstance(facts.get("lhb"), dict) else ""
+    if line:
+        body += (f'<p class="note">{esc(line)}'
+                 '<span class="dim">龙虎榜只反映上榜股票的席位交易，不代表机构整体动向，'
+                 '不构成投资建议。</span></p>')
+    return body
+
+
+def render_breadth(facts: dict) -> str:
+    """市场宽度与流动性分层（2026-12-19）：三行文字 + 最新一天的指标表"""
+    block = facts.get("breadth") if isinstance(facts.get("breadth"), dict) else None
+    if not block:
         return ""
-    head = "".join(f'<th>{esc(label)}</th>' for label, _ in cols)
-    row = "".join(f'<td class="num">{html}</td>' for _, html in cols)
-    return f'<table><tr>{head}</tr><tr>{row}</tr></table>'
+    lines = block.get("lines") or []
+    latest = (block.get("breadth") or [{}])[-1]
+    cols: list[tuple[str, str]] = []
+    if latest.get("up_1d_pct") is not None:
+        cols.append(("上涨占比", f'{latest["up_1d_pct"]:.1f}%'))
+    if latest.get("above_ma20_pct") is not None:
+        cols.append(("站上 20 日线", f'{latest["above_ma20_pct"]:.1f}%'))
+    if latest.get("above_ma60_pct") is not None:
+        cols.append(("站上 60 日线", f'{latest["above_ma60_pct"]:.1f}%'))
+    if latest.get("strong_trend_n") is not None:
+        cols.append(("强势股", f'{latest["strong_trend_n"]} 只'))
+    if latest.get("liq_top10_share") is not None:
+        cols.append(("前 10% 成交额集中度", f'{latest["liq_top10_share"]:.1f}%'))
+    if latest.get("n_turnover_ge_10y") is not None:
+        cols.append(("成交额≥10 亿", f'{latest["n_turnover_ge_10y"]} 只'))
+    body = ""
+    if cols:
+        head = "".join(f'<th>{esc(label)}</th>' for label, _ in cols)
+        row = "".join(f'<td class="num">{html_}</td>' for _, html_ in cols)
+        body += f'<table><tr>{head}</tr><tr>{row}</tr></table>'
+    if lines:
+        body += '<p class="note">' + "<br>".join(esc(s) for s in lines)
+        date_s = (latest.get("trade_date") or "")[5:]
+        body += (f'<br><span class="dim">样本：A 股当日有成交的股票（默认不含北交所），'
+                 f'前复权口径，数据日期 {esc(date_s) or "—"}；只描述市场环境，不构成投资建议。</span></p>')
+    return body
 
 
 # ── 下周关注 / 政策 / 摘要 ───────────────────────────────────────────
@@ -576,6 +616,7 @@ def render_html(facts: dict, narrative: Optional[dict] = None,
     sections = [
         ("基金池本周表现", render_pool(facts)),
         ("指数、成交与海外", render_indices(facts)),
+        ("市场宽度与流动性", render_breadth(facts)),
         ("行业与资金", render_sectors(facts)),
         ("赛道映射：谁受益、谁承压", render_sector_map(facts)),
         ("情绪与估值", render_sentiment_valuation(facts)),

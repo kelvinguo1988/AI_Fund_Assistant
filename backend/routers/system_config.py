@@ -153,6 +153,18 @@ async def _get_config_map(db: AsyncSession) -> dict[str, str]:
     return {c.config_key: c.config_value for c in configs}
 
 
+def _hithink_key_set(config_map: dict[str, str]) -> bool:
+    """同花顺 Key 是否可用（配置值或环境变量任一有值；只回布尔）"""
+    if (config_map.get("hithink_api_key") or "").strip():
+        return True
+    try:
+        from backend.config import settings
+
+        return bool((settings.HITHINK_FINANCE_API_KEY or "").strip())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @router.get("", response_model=ApiResponse[AIConfigOut])
 async def get_system_config(db: AsyncSession = Depends(get_db)):
     """获取系统配置"""
@@ -168,6 +180,7 @@ async def get_system_config(db: AsyncSession = Depends(get_db)):
         # 但构造响应时漏填 → 前端永远拿到 null、徽标不显示。
         version=version_display(),
         build_sha=BUILD_SHA,
+        hithink_key_set=_hithink_key_set(config_map),
     ))
 
 
@@ -219,6 +232,10 @@ async def update_system_config(
     if body.ai_fallback_model_id is not None:
         update_map["ai_fallback_model_id"] = body.ai_fallback_model_id.strip()
 
+    # 同花顺 Key：走同一个 KV；保存后清掉鉴权冷却（改对 Key 之后要能立刻重试）
+    if body.hithink_api_key is not None:
+        update_map["hithink_api_key"] = body.hithink_api_key.strip()
+
     for key, value in update_map.items():
         result = await db.execute(select(SystemConfig).where(SystemConfig.config_key == key))
         config = result.scalars().first()
@@ -228,6 +245,12 @@ async def update_system_config(
             db.add(SystemConfig(config_key=key, config_value=value))
 
     await db.commit()
+
+    # 改了同花顺 Key 就清掉鉴权冷却，否则改对之后仍要等 1 小时
+    if body.hithink_api_key is not None:
+        from backend.data_sources import hithink_source
+
+        hithink_source.clear_auth_cooldown()
 
     # 重新获取
     config_map = await _get_config_map(db)
@@ -241,6 +264,7 @@ async def update_system_config(
         # 但构造响应时漏填 → 前端永远拿到 null、徽标不显示。
         version=version_display(),
         build_sha=BUILD_SHA,
+        hithink_key_set=_hithink_key_set(config_map),
     ))
 
 
@@ -360,6 +384,32 @@ async def test_connectivity(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"AI API 配置无效: {e}")
     return ApiResponse(data=result)
+
+
+_HITHINK_TEST_MIN_INTERVAL = 10.0
+_hithink_last_test_at = 0.0
+
+
+@router.post("/hithink-test", response_model=ApiResponse[dict])
+async def test_hithink(db: AsyncSession = Depends(get_db)):
+    """同花顺「测试连接」：只发 1 个请求（代码检索）。
+
+    服务端 10 秒冷却防连点；测试失败**不**触发 1 小时鉴权冷却
+    （否则改对 Key 之后也重试不了）。返回体里不含 Key。
+    """
+    global _hithink_last_test_at
+    import time as _time
+
+    now = _time.monotonic()
+    left = _HITHINK_TEST_MIN_INTERVAL - (now - _hithink_last_test_at)
+    if left > 0:
+        raise HTTPException(status_code=429, detail=f"测试太频繁，请 {int(left) + 1} 秒后再试")
+    _hithink_last_test_at = now
+
+    from backend.data_sources import hithink_source
+
+    key = await hithink_source.get_key(db)
+    return ApiResponse(data=await hithink_source.test_connection(key))
 
 
 @router.get("/data-source-health", response_model=ApiResponse[dict])

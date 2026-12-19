@@ -32,6 +32,10 @@ TARGETS: list[dict[str, str]] = [
     # 接口要匿名 token，裸 HEAD 回 403 属正常（reachable=True 即网络可达）。
     {"name": "xueqiu.com", "url": "https://xueqiu.com"},
     {"name": "stock.xueqiu.com", "url": "https://stock.xueqiu.com"},
+    # 同花顺金融数据（2026-12-19）：龙虎榜、全市场趋势研究的数据源。
+    # 裸 HEAD 不带 Key 会回 4xx，reachable=True 只说明网络可达；
+    # 接口可用性看系统设置页的「测试连接」。
+    {"name": "fuyao.aicubes.cn", "url": "https://fuyao.aicubes.cn"},
 ]
 
 _PRIVATE_NETS = [

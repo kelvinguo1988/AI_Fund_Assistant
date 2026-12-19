@@ -159,6 +159,22 @@ def _tracks(facts: dict) -> Optional[str]:
     return "赛道：" + "；".join(parts) + "。"
 
 
+def _breadth(facts: dict) -> Optional[str]:
+    """市场宽度一句（2026-12-19）：只报最新一天，不做推断"""
+    block = facts.get("breadth") if isinstance(facts.get("breadth"), dict) else None
+    rows = (block or {}).get("breadth") or []
+    if not rows:
+        return None
+    last = rows[-1]
+    if last.get("up_1d_pct") is None or last.get("above_ma20_pct") is None:
+        return None
+    s = (f"市场宽度（{str(last.get('trade_date') or '')[5:]}）："
+         f"上涨占比 {last['up_1d_pct']:.1f}%，站上 20 日线 {last['above_ma20_pct']:.1f}%")
+    if last.get("above_ma60_pct") is not None:
+        s += f"，站上 60 日线 {last['above_ma60_pct']:.1f}%"
+    return s + "。"
+
+
 def _sentiment(facts: dict) -> Optional[str]:
     sent = facts.get("sentiment") or {}
     val = facts.get("valuation") or {}
@@ -174,6 +190,13 @@ def _sentiment(facts: dict) -> Optional[str]:
             s = f"全A PB {val['pb']:.2f}、全历史分位 {val['pb_pct_all']:.1f}%"
         parts.append(s)
     return "情绪与估值：" + "；".join(parts) + "。" if parts else None
+
+
+def _lhb(facts: dict) -> Optional[str]:
+    """龙虎榜一句（2026-12-19）：只反映上榜股票的席位交易"""
+    block = facts.get("lhb")
+    line = (block or {}).get("line") if isinstance(block, dict) else None
+    return line or None
 
 
 def _next_week(calendar: Optional[dict]) -> Optional[str]:
@@ -203,6 +226,10 @@ def build_summary(facts: dict, calendar: Optional[dict] = None) -> list[str]:
     if s := _tracks(facts):
         out.append(s)
     if s := _sentiment(facts):
+        out.append(s)
+    if s := _lhb(facts):
+        out.append(s)
+    if s := _breadth(facts):
         out.append(s)
     if s := _next_week(calendar):
         out.append(s)

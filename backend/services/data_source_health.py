@@ -94,6 +94,18 @@ def _collect_cooldowns(now: float) -> list[dict[str, Any]]:
         out.append({"name": "xueqiu.api", "remaining_seconds": round(left, 1),
                     "note": note or "请求失败后静默"})
 
+    # 同花顺金融数据（2026-12-19）：鉴权失败 1 小时 / 秒级限流 30s / 5xx 600s /
+    # 日限额熔断到次日 00:05（熔断状态持久化在 system_config）。
+    from backend.data_sources import hithink_source
+    left, note = hithink_source.cooldown()
+    if left > 0:
+        item = {"name": "hithink.api", "remaining_seconds": round(left, 1),
+                "note": note or "接口不可用，冷却中"}
+        last = hithink_source.last_error()
+        if last.get("code") is not None or last.get("request_id"):
+            item["last_error"] = last
+        out.append(item)
+
     # 宽基 ETF 量能：东财日线失败后静默 1 小时，期间日线基准直接走雪球
     from backend.services import etf_volume_service
     item = _cooldown("etf_volume.eastmoney_kline", etf_volume_service._em_kline_fail_until, now,
@@ -173,6 +185,10 @@ _FRESHNESS_RULES = {
     "sector_flow": (5, "板块资金流日频"),
     "us_market_timing": (40, "月频趋势，容忍度宽"),
     "tencent_fund_nav": (5, "官方净值日频；>5 天覆盖周末+短假"),
+    # 2026-12-19：M6 顺手补上（ETF 量能历史原先没登记，日线源停摆两周也看不出来）
+    "etf_volume_history": (5, "日频自存历史；>5 天说明日线基准断了"),
+    "lhb_daily": (4, "日频龙虎榜；>4 天覆盖周末+短假"),
+    "market_breadth": (5, "全市场宽度日频；>5 天说明增量文件没更新"),
 }
 
 
@@ -275,6 +291,36 @@ def _collect_freshness(now: float) -> list[dict[str, Any]]:
     except Exception:  # noqa: BLE001
         pass
 
+    # 龙虎榜（2026-12-19）：KV 里最新一个交易日
+    try:
+        import json
+        import sqlite3
+
+        from backend.config import settings
+
+        path = f"{settings.DATABASE_DIR}/{settings.DATABASE_NAME}"
+        con = sqlite3.connect(path, timeout=3)
+        try:
+            row = con.execute(
+                "select data_json from fund_data_caches where cache_key=?", ("lhb_daily",)
+            ).fetchone()
+        finally:
+            con.close()
+        days = json.loads(row[0]) if row and row[0] else {}
+        ok_keys = sorted(k for k, v in (days or {}).items()
+                         if isinstance(v, dict) and v.get("status") == "ok")
+        _add("lhb_daily", ok_keys[-1] if ok_keys else None)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 全市场宽度（2026-12-19）：读本地 DuckDB 面板的最新交易日
+    try:
+        from backend.services import market_panel
+
+        _add("market_breadth", market_panel.latest_trade_date())
+    except Exception:  # noqa: BLE001
+        pass
+
     # 腾讯官方净值（2026-11-26 新增，fundgz 下线后的主数据源）：
     # 从实时估值缓存里取最新净值日期，判断官方净值链路是否还活着
     try:
@@ -373,6 +419,7 @@ def collect_health() -> dict[str, Any]:
     caches = _collect_caches(now)
     freshness = _collect_freshness(now)
     schedule_freshness = _collect_schedule_freshness(now)
+    quality = _collect_quality()
     return {
         "generated_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
         "cooldowns": cooldowns,
@@ -380,6 +427,7 @@ def collect_health() -> dict[str, Any]:
         "freshness": freshness,
         "schedule_freshness": schedule_freshness,
         "scheduler": _collect_scheduler(now),
+        "quality": quality,
         "summary": {
             "cooldown_count": len(cooldowns),
             "stale_cache_count": sum(1 for c in caches if c["stale"]),
@@ -387,5 +435,70 @@ def collect_health() -> dict[str, Any]:
             "stale_data_count": sum(1 for f in freshness if f["stale"]),
             "stale_data_names": [f["name"] for f in freshness if f["stale"]],
             "stale_schedule_count": sum(1 for f in schedule_freshness if f["stale"]),
+            "quality_error_count": quality["summary"]["error"],
+            "quality_warn_count": quality["summary"]["warn"],
         },
+    }
+
+
+def _collect_quality() -> dict[str, Any]:
+    """值级检查 + 全市场面板 SQL 检查（2026-12-19）
+
+    只读既有内存状态与本地库，零网络；任何一项失败都不能让健康快照整体崩。
+    """
+    from backend.services import data_quality
+
+    results: list[dict] = []
+
+    # ETF 量能自存历史：从 DB 直接读（健康快照是同步上下文，用短连接）
+    try:
+        import json
+        import sqlite3
+
+        from backend.config import settings
+
+        path = f"{settings.DATABASE_DIR}/{settings.DATABASE_NAME}"
+        con = sqlite3.connect(path, timeout=3)
+        try:
+            row = con.execute(
+                "select data_json from fund_data_caches where cache_key=?",
+                ("etf_volume_history",),
+            ).fetchone()
+        finally:
+            con.close()
+        if row and row[0]:
+            results.extend(data_quality.check_etf_volume(json.loads(row[0])))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 龙虎榜：从 KV 读最近数据做两项检查
+    try:
+        import json
+        import sqlite3
+
+        from backend.config import settings
+
+        path = f"{settings.DATABASE_DIR}/{settings.DATABASE_NAME}"
+        con = sqlite3.connect(path, timeout=3)
+        try:
+            row = con.execute(
+                "select data_json from fund_data_caches where cache_key=?",
+                ("lhb_daily",),
+            ).fetchone()
+        finally:
+            con.close()
+        if row and row[0]:
+            results.extend(data_quality.check_lhb(json.loads(row[0])))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 全市场面板：DuckDB SQL 检查（未装 duckdb / 无库文件时返回空）
+    try:
+        results.extend(data_quality.run_panel_checks())
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "checks": results,
+        "summary": data_quality.summarize(results),
     }

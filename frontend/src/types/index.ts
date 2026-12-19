@@ -200,7 +200,8 @@ export interface PushChannelOut {
 }
 
 /* ── 调度计划 ────────────────────────────────────────────────────── */
-export type ScheduleTaskType = 'analysis_push' | 'ai_daily_brief' | 'etf_volume_brief';
+export type ScheduleTaskType = 'analysis_push' | 'ai_daily_brief' | 'etf_volume_brief'
+  | 'market_breadth_update';
 
 export interface ScheduleCreate {
   name: string;
@@ -307,6 +308,8 @@ export interface AIConfigUpdate {
   ai_api_key?: string | null;
   ai_base_url?: string | null;
   ai_model_id?: string | null;
+  /** 同花顺金融数据 Key：空串 = 清除，不传 = 不改（2026-12-19） */
+  hithink_api_key?: string | null;
 }
 
 export interface AIModelPreset {
@@ -326,6 +329,17 @@ export interface AIConfigOut {
   presets: AIModelPreset[];
   version?: string | null;
   build_sha?: string | null;
+  /** 同花顺金融数据 Key 是否已配置（只回布尔，不回显 Key） */
+  hithink_key_set?: boolean;
+}
+
+/** 同花顺「测试连接」结果（不含 Key） */
+export interface HithinkTestResult {
+  ok: boolean;
+  code: number | null;
+  latency_ms: number | null;
+  request_id: string;
+  message: string;
 }
 
 /** AI 通道凭证过期状态（系统设置页预警横幅用，2026-12-13） */
@@ -610,6 +624,8 @@ export interface DataSourceHealth {
   };
   /** 定时计划的上次运行新鲜度（取数正常但推送链路没跑，同样要能发现） */
   schedule_freshness: DataSourceScheduleFreshness[];
+  /** 值级检查 + 全市场面板 SQL 检查（2026-12-19，M6） */
+  quality?: DataQualityReport;
   summary: {
     cooldown_count: number;
     stale_cache_count: number;
@@ -618,7 +634,23 @@ export interface DataSourceHealth {
     stale_data_names: string[];
     /** 超过 2 天未运行的启用计划数 */
     stale_schedule_count: number;
+    /** quality 里 error 级且未通过的项数 */
+    quality_error_count?: number;
+    quality_warn_count?: number;
   };
+}
+
+export interface DataQualityResult {
+  check: string;
+  severity: 'error' | 'warn' | 'info';
+  ok: boolean;
+  scope: string;
+  detail: string;
+}
+
+export interface DataQualityReport {
+  checks: DataQualityResult[];
+  summary: { error: number; warn: number; info: number; failed: string[] };
 }
 
 export interface DataSourceScheduleFreshness {

@@ -39,6 +39,8 @@ import { Refresh as RefreshIcon, PlayArrow as PlayArrowIcon } from '@mui/icons-m
 import SignalIndicator from '../components/SignalIndicator';
 import ScoreGauge from '../components/ScoreGauge';
 import FactorRadarChart from '../components/FactorRadarChart';
+import DragonTigerCard from '../components/DragonTigerCard';
+import MarketBreadthCard from '../components/MarketBreadthCard';
 import { analysisApi } from '../api/analysis';
 import { fundApi } from '../api/fund';
 import { systemApi } from '../api/system';
@@ -604,6 +606,12 @@ const Dashboard: React.FC = () => {
           </Card>
         </Grid>
       </Grid>
+
+      {/* ── 全市场宽度与流动性（本地 DuckDB 面板，同花顺导出文件导入）── */}
+      <MarketBreadthCard />
+
+      {/* ── 龙虎榜机构与游资观察（只读观察面板，不是择时信号）── */}
+      <DragonTigerCard />
 
       {/* ── 市场环境 — 估值分位 / 情绪 / 资金面 ── */}
       <Typography variant="subtitle1" gutterBottom sx={{ mt: 0.5, fontWeight: 700 }}>市场环境</Typography>

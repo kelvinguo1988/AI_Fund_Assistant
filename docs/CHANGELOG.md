@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- [改进] 同花顺 Key 的后台配置入口收口到 `PUT /api/system`：页面上输入框留空点「保存」不再把 Key 删掉（提示改为「要删除请点清除」），删除只走「清除」按钮；移除 `hithink_source.save_key` 这第二套写库实现，保存非空值同时清鉴权冷却，响应只回 `hithink_key_set` 布尔
+- [新功能] 同花顺接口调用模块（`backend/data_sources/hithink_source.py`）：`X-api-key` 鉴权、错误码分类、串行限速（0.25s 间隔 + 抖动）、5xx 重试 2 次、鉴权/失败/限流三类冷却、200 次/日自设上限与日限额熔断（持久化到 `hithink_daily_quota_until`，次日 00:05 恢复）；预签名下载地址只留内存，不写日志、不进接口返回、不存夹具；Key 只从系统设置页或用户级凭据文件读取，不回显
+- [新功能] 龙虎榜机构与游资观察（M1）：`GET /api/market/dragon-tiger`、`POST /api/market/dragon-tiger/refresh`（60 秒冷却）、`GET /api/market/dragon-tiger/stock`（个股机构明细，当天缓存）；每日汇总存 KV `lhb_daily`（保留 250 个交易日），首次回填 25 个交易日、之后每次顺手补 5 个；仪表盘卡片 + 全部榜/机构榜/游资榜三视角视图 + 个股下钻；周报「情绪与估值」段加一行；固定声明「只反映上榜股票的席位交易，不构成投资建议」
+- [新功能] 全市场趋势研究（M2）：本地 DuckDB 面板 `data/market_panel.duckdb`（原始层/计算层/视图层，`memory_limit=512MB`、`threads=1`、单连接单写），全量与增量导入、复权事件与前复权因子、宽度与流动性分层计算、新鲜度闸门（落后超 7 个交易日拒绝增量）、8 条 SQL 质量检查；`GET /api/market/breadth`、`/status`、`POST /import`（后台）、`/refresh`（60 秒冷却）；仪表盘「市场宽度与流动性」卡（三条线、分层、指数对照、数据日期与口径）；周报市场环境段加宽度/趋势结构/流动性分层三行；新增定时任务类型 `market_breadth_update`
+- [新功能] 数据质量声明式检查（M6，`backend/services/data_quality.py`）：ETF 量能四项（全天成交额为正、14 点不超全天、按自身中位数的离群、尾盘形状 info）、龙虎榜两项（count 对账、机构净额越界）、宽度一项（占比范围与家数）、净值序列一项，结果进健康快照 `quality` 字段；ETF 量能页在 error 级问题时提示
+- [改进] ETF 量能基准过期标注：基准末点缺 1 个交易日以上时保留倍数并在卡片/页面标注「基准截至 MM-DD，缺 N 个交易日」；14:00 采样的当日 K 线不再写进历史（未收盘的一天不算全天）
+- [改进] Agent 结果纪律：工具结果被截断时完整结果落盘 `data/agent_tool_exports/`（保留最近 100 份），返回体带 `saved_path` / `rows_total` / 提示；提示词明确「大结果读文件、不反复重查」
+- [测试] 文档即契约：`tests/test_docs_contract.py` 校验 README「API 概览」与真实路由双向一致（含豁免清单及理由）、反引号里的仓库路径存在、JSON 代码块可解析；README 补齐 11 条缺失路由
 - [文档] 同花顺金融数据借鉴方案：验证结论、模块设计与开发测试计划（`docs/HITHINK_BORROW_PLAN.md`，设计待确认），重点两项为龙虎榜机构与游资观察、全市场趋势研究，数据都取自同花顺接口（全市场面板用 DuckDB 1.4.5，已核对是 Python 3.9 可用的最后版本）；新增接入前验证脚本 `scripts/verify_hithink_source.py`（不需要 Key 的部分已跑通：开发机与 NAS 容器内均可达，缺 Key 时线上返回 `2003` 而非文档写的 `2001`；带 Key 共 17 个请求，覆盖 ETF、龙虎榜、全市场数据导出的权限与文件体积、A 股代码表、指数日线、全市场快照；40 个离线自测）
 - [新功能] 历史报告导出备份与导入恢复（JSON 格式，含全部因子评分及信号）
 - [新功能] 基金池 JSON 一键导出

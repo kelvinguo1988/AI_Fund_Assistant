@@ -47,7 +47,7 @@ import { conceptMapApi, type ConceptMapProgress } from '../api/fund';
 import { aiSkillApi, SKILL_EXAMPLE, type AISkillPayload } from '../api/aiSkill';
 import ConfirmDialog from '../components/ConfirmDialog';
 import type { AISkill } from '../types';
-import type { ConnectivityResult, AIConfigOut, DataSourceHealth, DataSourceCache, CredentialStatus } from '../types';
+import type { ConnectivityResult, AIConfigOut, DataSourceHealth, DataSourceCache, CredentialStatus, HithinkTestResult } from '../types';
 
 /** 秒 → 人话时长 */
 const fmtSpan = (s: number): string =>
@@ -232,6 +232,54 @@ const SystemPage: React.FC = () => {
   const [etfHintsOn, setEtfHintsOn] = useState(true);
   const [otcHintsOn, setOtcHintsOn] = useState(true);
 
+  // 同花顺金融数据（2026-12-19）：Key 页面填写、存 system_config，读取只回布尔
+  const [hithinkKey, setHithinkKey] = useState('');
+  const [hithinkKeySet, setHithinkKeySet] = useState(false);
+  const [hithinkSaving, setHithinkSaving] = useState(false);
+  const [hithinkTesting, setHithinkTesting] = useState(false);
+  const [hithinkResult, setHithinkResult] = useState<HithinkTestResult | null>(null);
+
+  const saveHithinkKey = async () => {
+    // 空串在后端语义是「清除」。输入框为空时点保存不能当成删除 —— 与输入框下方的
+    // 「留空 = 不改」一致，删除只走「清除」按钮（否则手滑一下就丢 Key）
+    const value = hithinkKey.trim();
+    if (!value) {
+      setNotice(hithinkKeySet
+        ? '输入框为空，Key 未改动；要删除请点「清除」'
+        : '请先粘贴同花顺 API Key');
+      return;
+    }
+    setHithinkSaving(true);
+    try {
+      const res = await systemApi.updateConfig({ hithink_api_key: value });
+      if (res.data) {
+        setAiConfig(res.data);
+        setHithinkKeySet(!!res.data.hithink_key_set);
+        setHithinkKey('');
+        setHithinkResult(null);
+        setNotice('同花顺 Key 已保存');
+      }
+      setError(null);
+    } catch (err: any) {
+      setError(err?.response?.data?.detail || err?.message || '保存同花顺 Key 失败');
+    } finally {
+      setHithinkSaving(false);
+    }
+  };
+
+  const testHithink = async () => {
+    setHithinkTesting(true);
+    try {
+      const res = await systemApi.testHithink();
+      setHithinkResult(res.data || null);
+      setError(null);
+    } catch (err: any) {
+      setError(err?.response?.data?.detail || err?.message || '测试连接失败');
+    } finally {
+      setHithinkTesting(false);
+    }
+  };
+
   const saveFlags = async (patch: { etf_hints_enabled?: boolean; otc_hints_enabled?: boolean }) => {
     try {
       const res = await systemApi.updateFeatureFlags(patch);
@@ -319,6 +367,7 @@ const SystemPage: React.FC = () => {
           setAiModel(cfg.ai_model);
           setAiBaseUrl(cfg.ai_base_url);
           setAiModelId(cfg.ai_model_id || '');
+          setHithinkKeySet(!!cfg.hithink_key_set);
           // 凭证过期状态（失败静默，不影响主配置）
           systemApi.getCredentialStatus()
             .then((cs) => setCredStatus(cs.data || null))
@@ -560,6 +609,93 @@ const SystemPage: React.FC = () => {
           >
             {aiSaving ? '保存中...' : '保存配置'}
           </Button>
+        </CardContent>
+      </Card>
+
+      {/* ── 数据源 · 同花顺金融数据（2026-12-19）── */}
+      <Card sx={{ mb: 3 }}>
+        <CardContent>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
+            <Typography variant="h6">数据源 · 同花顺金融数据</Typography>
+            <Chip
+              size="small"
+              color={hithinkKeySet ? 'success' : 'default'}
+              label={hithinkKeySet ? '已配置' : '未配置'}
+            />
+          </Box>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+            用于龙虎榜机构与游资观察、全市场趋势研究。Key 只发往 fuyao.aicubes.cn，
+            保存后不再回显；未配置时相关功能自动停用，不影响其他数据源。
+          </Typography>
+          <Grid container spacing={2} alignItems="flex-start">
+            <Grid item xs={12} sm={6} md={4}>
+              <TextField
+                label="同花顺 API Key"
+                type="password"
+                value={hithinkKey}
+                onChange={(e) => setHithinkKey(e.target.value)}
+                placeholder={hithinkKeySet ? '已配置，留空表示不修改' : '粘贴 API Key'}
+                fullWidth
+                size="small"
+                helperText="留空保存 = 不改；清空后点「清除」可删除"
+              />
+            </Grid>
+            <Grid item xs={12} sm={6} md={8}>
+              <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+                <Button
+                  variant="contained"
+                  size="small"
+                  disabled={hithinkSaving}
+                  onClick={saveHithinkKey}
+                >
+                  {hithinkSaving ? '保存中…' : '保存 Key'}
+                </Button>
+                <Button
+                  variant="outlined"
+                  size="small"
+                  disabled={hithinkTesting || !hithinkKeySet}
+                  onClick={testHithink}
+                >
+                  {hithinkTesting ? '测试中…' : '测试连接'}
+                </Button>
+                <Button
+                  size="small"
+                  color="inherit"
+                  disabled={hithinkSaving || !hithinkKeySet}
+                  onClick={async () => {
+                    setHithinkSaving(true);
+                    try {
+                      const res = await systemApi.updateConfig({ hithink_api_key: '' });
+                      if (res.data) {
+                        setAiConfig(res.data);
+                        setHithinkKeySet(!!res.data.hithink_key_set);
+                      }
+                      setHithinkKey('');
+                      setHithinkResult(null);
+                      setNotice('同花顺 Key 已清除');
+                      setError(null);
+                    } catch (err: any) {
+                      setError(err?.response?.data?.detail || err?.message || '清除同花顺 Key 失败');
+                    } finally {
+                      setHithinkSaving(false);
+                    }
+                  }}
+                >
+                  清除
+                </Button>
+              </Box>
+              {hithinkResult && (
+                <Alert
+                  severity={hithinkResult.ok ? 'success' : 'error'}
+                  sx={{ mt: 1.5 }}
+                >
+                  {hithinkResult.ok
+                    ? `连接成功 · ${hithinkResult.latency_ms ?? '-'} ms · request_id ${hithinkResult.request_id || '-'}`
+                    : `连接失败 · code=${hithinkResult.code ?? '-'} · ${hithinkResult.message || '未知原因'}`}
+                </Alert>
+              )}
+            </Grid>
+          </Grid>
         </CardContent>
       </Card>
 

@@ -17,6 +17,7 @@
 全部走 AKShareAdapter._call（全局信号量 + 限连类错误不重试），类级缓存 1h。
 """
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
@@ -501,6 +502,47 @@ async def fetch_sentiment(end: date) -> dict:
     return out
 
 
+async def _fetch_lhb_row(db) -> Optional[dict]:
+    """周报用的龙虎榜一行（零上游请求：只读 KV；当天没数据时尝试补一次）
+
+    返回 {"trade_date", ...build_day 字段, "line"}；没有数据返回 None
+    （整行不出现，不写"暂无"）。
+    """
+    from backend.services import dragon_tiger_service as lhb
+
+    try:
+        await lhb.refresh(db)          # 幂等：只补最近 10 个交易日里缺的
+    except Exception as e:  # noqa: BLE001 - 补数失败不影响读旧数据
+        logger.debug("周报补龙虎榜失败: %s: %s", type(e).__name__, str(e)[:80])
+    payload = await lhb.get_series(db, days_n=1)
+    latest = payload.get("latest")
+    if not latest or latest.get("status") != "ok":
+        return None
+    line = lhb.sentiment_line(latest)
+    if not line:
+        return None
+    return {**latest, "line": line}
+
+
+async def _fetch_breadth_rows(db) -> Optional[dict]:
+    """周报用的市场宽度三行（零上游请求：只读本地 DuckDB 面板）
+
+    返回 {"breadth": [...], "indexes": [...], "lines": [...]}；没有数据返回 None。
+    """
+    from backend.services import market_breadth_service as svc
+
+    try:
+        breadth = await asyncio.to_thread(svc.read_breadth, 30)
+        indexes = await asyncio.to_thread(svc.read_indexes, 30)
+    except Exception as e:  # noqa: BLE001 - duckdb 未装 / 库损坏按无数据处理
+        logger.debug("周报读市场宽度失败: %s: %s", type(e).__name__, str(e)[:80])
+        return None
+    lines = svc.weekly_lines(indexes, breadth)
+    if not lines:
+        return None
+    return {"breadth": breadth, "indexes": indexes, "lines": lines}
+
+
 async def _recent_trade_dates(end: date, days: int = 30) -> list[str]:
     """近 N 天的 A 股交易日（升序 YYYY-MM-DD）——用新浪交易日历，单请求、可缓存
 
@@ -774,6 +816,10 @@ async def collect_facts(
          "prev_avg_yi": prev_avg, "wow_pct": None})
     sentiment = await _safe("sentiment", lambda: fetch_sentiment(end),
                             {"limit_up_count": None, "note": "情绪数据不可用"})
+    # 龙虎榜一行 + 市场宽度三行（2026-12-19，M1/M2）：只读本地缓存/面板，零上游请求；
+    # 没有数据时整块不出现（不占位、不写"暂无"）
+    lhb = await _safe("lhb", lambda: _fetch_lhb_row(db), None)
+    breadth = await _safe("breadth", lambda: _fetch_breadth_rows(db), None)
     valuation = await _safe("valuation", lambda: fetch_market_valuation(),
                             {"pb_pct_all": None})
     policy = None
@@ -812,6 +858,10 @@ async def collect_facts(
         "macro": macro,
         "turnover": turnover,
         "sentiment": sentiment,
+        # 龙虎榜：{"trade_date", ...build_day 字段, "line"} 或 None
+        "lhb": lhb,
+        # 市场宽度：{"breadth": [...], "indexes": [...], "lines": [...]} 或 None
+        "breadth": breadth,
         "valuation": valuation,
         "policy": policy,   # None = 未启用采集（区别于采集后为空列表）
         "sectors": {

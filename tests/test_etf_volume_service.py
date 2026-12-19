@@ -415,7 +415,29 @@ class TestSnapshot:
         assert hs["proj"] == pytest.approx(50 * YI) and hs["base"] == pytest.approx(90 * YI)
         assert hs["mult"] == pytest.approx(50 / 90)
         assert snap["groups"][1]["flag"] == "high" and snap["groups"][0]["flag"] == "low"
-        assert snap["missing"] == {"no_quote": [], "no_base": [], "no_share": []}
+        assert snap["missing"] == {"no_quote": [], "no_base": [], "no_share": [],
+                                   "stale_base": []}
+
+    def test_stale_baseline_is_annotated_not_rejected(self):
+        """基准整体偏旧时保留倍数并标注缺口（M6）：带标注的数字比没有数字有用"""
+        at = datetime(2026, 12, 18, 14, 0)
+        rows = {"510300": _row(0.701 * 40, when=at)}
+        daily = {"510300": _days(20, 50, end=date(2026, 12, 9))}   # 基准停在 12-09
+        snap = _snap(rows, daily, at, watch=WATCH[:1])
+        it = _item(snap, "510300")
+        assert it["mult"] == pytest.approx(0.8)                   # 数字照常给
+        assert it["base_end"] == "2026-12-09"
+        assert it["base_gap_days"] == 6                           # 12-10 ~ 12-17 六个交易日
+        assert snap["missing"]["stale_base"] == [
+            {"code": "510300", "name": it["name"],
+             "base_end": "2026-12-09", "gap_days": 6}]
+        assert "基准截至 12-09，缺 6 个交易日（1 只受影响）" in v.build_card(snap)
+
+    def test_fresh_baseline_has_no_annotation(self):
+        snap = _snap()
+        assert all((i.get("base_gap_days") or 0) == 0 for i in snap["items"])
+        assert snap["missing"]["stale_base"] == []
+        assert "基准截至" not in v.build_card(snap)
 
     def test_not_live_is_full_day_and_excludes_quote_date(self):
         """周末预览：行情是周五全天数据 → 不折算；基准只算严格早于行情日的日子"""
@@ -542,6 +564,28 @@ class TestHistory:
         out = v.update_history(hist, {}, _snap({}))
         assert before == 130 and len(hist["days"]) == 130
         assert len(out["days"]) == v.HISTORY_DAYS and "2026-06-15" not in out["days"]
+
+    def test_unfinished_day_bar_not_stored_before_close(self):
+        """盘中日线带的当日 K 线只走了约四分之三，不能当全天成交额入库（M6）"""
+        at = datetime(2026, 12, 11, 14, 0)
+        snap = _snap({}, at=at, watch=WATCH[:1])
+        hist = v.update_history(None, {"510300": [("2026-12-10", 50 * YI),
+                                                  ("2026-12-11", 31 * YI)]}, snap)
+        assert "2026-12-10" in hist["days"]
+        assert "2026-12-11" not in hist["days"]
+
+    def test_finished_day_bar_stored_after_close(self):
+        at = datetime(2026, 12, 11, 15, 5)
+        snap = _snap({}, at=at, watch=WATCH[:1])
+        hist = v.update_history(None, {"510300": [("2026-12-11", 50 * YI)]}, snap)
+        assert hist["days"]["2026-12-11"]["510300"]["full"] == pytest.approx(50 * YI)
+
+    def test_previous_day_bar_still_stored_before_close(self):
+        """15:00 前只拦「采样日当天」那一根，更早的完整日线照常回填"""
+        at = datetime(2026, 12, 14, 10, 0)
+        snap = _snap({}, at=at, watch=WATCH[:1])
+        hist = v.update_history(None, {"510300": [("2026-12-11", 50 * YI)]}, snap)
+        assert hist["days"]["2026-12-11"]["510300"]["full"] == pytest.approx(50 * YI)
 
 
 class TestCard:

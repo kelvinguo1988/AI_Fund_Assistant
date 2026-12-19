@@ -77,6 +77,10 @@ export interface EtfVolumeItem {
   proj?: number | null;
   base?: number | null;
   base_days?: number;
+  /** 基准末点日期（近 20 个交易日均值的最后一天） */
+  base_end?: string | null;
+  /** 基准末点到最后一个交易日之间缺的交易日数；≥1 时页面要标注 */
+  base_gap_days?: number;
   mult?: number | null;
   flag?: 'high' | 'low' | '';
 }
@@ -101,7 +105,13 @@ export interface EtfVolumeSnapshot {
   total: EtfVolumeAgg | null;
   groups: EtfVolumeGroup[];
   items: EtfVolumeItem[];
-  missing: { no_quote: string[]; no_base: string[]; no_share: string[] };
+  missing: {
+    no_quote: string[];
+    no_base: string[];
+    no_share: string[];
+    /** 基准末点缺交易日的标的（保留数字并标注，不拒绝计算） */
+    stale_base?: { code: string; name: string; base_end: string | null; gap_days: number }[];
+  };
   watch_key: string;
   card?: string;
   title?: string;

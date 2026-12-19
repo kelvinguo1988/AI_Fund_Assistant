@@ -27,3 +27,8 @@ pytest-asyncio~=1.2
 # 不显式声明时只能靠传递依赖，镜像里可能没有 → 温度计式的静默失败，故明确列出。
 cryptography>=42.0,<46.0
 curl-cffi>=0.13.0
+
+# 全市场面板（2026-12-19，docs/HITHINK_BORROW_PLAN.md M2）：直接读 Parquet、
+# 按需流式处理。1.4.5 是 Python 3.9 能用的最后一个版本（2.x 需要 3.11）；
+# 升级镜像 Python 时再评估，版本先写死。
+duckdb==1.4.5

@@ -532,6 +532,18 @@ def _hist_days(hist) -> dict:
 def _baseline(code: str, bars, hist_days: dict, quote_date: str) -> tuple:
     """(近 BASE_DAYS 个交易日全天成交额均值, 实际天数)。日线不足时用自存历史补；
     合计仍不足 MIN_BASE_DAYS 天 → (None, 天数)。只算严格早于 quote_date 的日子。"""
+    mean, n, _gap, _end = _baseline_detail(code, bars, hist_days, quote_date)
+    return mean, n
+
+
+def _baseline_detail(code: str, bars, hist_days: dict, quote_date: str) -> tuple:
+    """(均值, 天数, 缺口交易日数, 基准末点日期)
+
+    2026-12-19（M6）：原实现只要求凑够 10 天，不看最近一根是哪天的 —— 日线源
+    停摆两周后倍数照样算得出来，只是基准整体偏旧。这里同时返回基准末点与
+    「末点到 quote_date 之间缺了几个交易日」，缺 1 天以上时页面在倍数后面注明。
+    保留数字并标注，不拒绝计算（带标注的数字比没有数字有用）。
+    """
     pts = [(d, a) for d, a in (bars or []) if d < quote_date]
     if len(pts) < BASE_DAYS and hist_days:
         have = {d for d, _ in pts}
@@ -547,8 +559,29 @@ def _baseline(code: str, bars, hist_days: dict, quote_date: str) -> tuple:
     pts.sort()
     pts = pts[-BASE_DAYS:]
     if len(pts) < MIN_BASE_DAYS:
-        return None, len(pts)
-    return sum(a for _, a in pts) / len(pts), len(pts)
+        return None, len(pts), None, None
+    end = pts[-1][0]
+    gap = _trading_gap(end, quote_date)
+    return sum(a for _, a in pts) / len(pts), len(pts), gap, end
+
+
+def _trading_gap(end: str, quote_date: str) -> Optional[int]:
+    """(end, quote_date) 之间缺了几个交易日（end 之后、quote_date 之前）"""
+    from backend.data_sources.trading_calendar import is_trading_day
+
+    try:
+        d = date.fromisoformat(str(end)[:10])
+        q = date.fromisoformat(str(quote_date)[:10])
+    except (TypeError, ValueError):
+        return None
+    if d >= q:
+        return 0
+    gap, cur = 0, d + timedelta(days=1)
+    while cur < q and gap < 60:
+        if is_trading_day(cur):
+            gap += 1
+        cur += timedelta(days=1)
+    return gap
 
 
 def _flag(mult, high_x: float, low_x: float) -> str:
@@ -618,7 +651,8 @@ def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
         when = row.get("when") or sampled_at
         live = quote_date == sampled_date
         share = expected_share(code, when) if live else 1.0
-        base, n = _baseline(code, daily.get(code), hist_days, quote_date)
+        base, n, gap, base_end = _baseline_detail(
+            code, daily.get(code), hist_days, quote_date)
         proj = row["amount"] / share if share else None
         mult = proj / base if proj is not None and base is not None else None
         item.update({
@@ -627,6 +661,8 @@ def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
             "name": w.get("name") or row.get("name") or code,
             "price": row.get("price"), "pct": row.get("pct"), "amount": row["amount"],
             "share": share, "proj": proj, "base": base, "base_days": n,
+            # 基准新鲜度（2026-12-19，M6）：缺 1 个交易日以上时页面要标注
+            "base_end": base_end, "base_gap_days": gap,
             "mult": mult, "flag": _flag(mult, high_x, low_x),
             "tier": _tier(mult, surge_x, notable_x, extreme_x),
             "is_surge": mult is not None and mult >= surge_x,
@@ -671,6 +707,12 @@ def build_snapshot(watch: list, rows: dict, daily: dict, sampled_at: datetime,
             "no_quote": [i["name"] for i in items if i["status"] == "no_quote"],
             "no_base": [i["name"] for i in ok if i.get("base") is None],
             "no_share": [i["name"] for i in ok if i.get("base") is not None and i.get("proj") is None],
+            # 基准末点与缺口交易日（2026-12-19，M6）：页面据此在倍数后标注
+            "stale_base": [
+                {"code": i["code"], "name": i["name"],
+                 "base_end": i.get("base_end"), "gap_days": i.get("base_gap_days")}
+                for i in ok if (i.get("base_gap_days") or 0) >= 1
+            ],
         },
         "watch_key": "|".join(w["code"] for w in watch),
     }
@@ -681,13 +723,23 @@ def update_history(history, daily: dict, snap: dict) -> dict:
 
     full = 全天成交额（每次拿到的日线都回填）；a14 = 14 点窗口内的盘中成交额，
     留给日后按标的自校准折算系数（这次只用实测的组级系数）。保留最近 120 个交易日。
+
+    2026-12-19（M6）：15:00 之前拿到的、日期等于采样日的 K 线**不入库** ——
+    盘中日线接口通常会带上当日还没走完的一根，存成「全天成交额」只走了约
+    四分之三（偏低约 23%）。平时 15:05 那次会用完整值覆盖，但若 15:05 失败、
+    次日又恰好取不到这只，偏低的值就会进基准。
     """
     days = copy.deepcopy(_hist_days(history))
+    at = datetime.strptime(snap["sampled_at"], "%Y-%m-%d %H:%M:%S")
+    sampled_day = at.date().isoformat()
+    before_close = (at.hour, at.minute) < (15, 0)
     for code, bars in (daily or {}).items():
         for d, amt in bars or []:
-            if amt is not None:
-                days.setdefault(d, {}).setdefault(code, {})["full"] = amt
-    at = datetime.strptime(snap["sampled_at"], "%Y-%m-%d %H:%M:%S")
+            if amt is None:
+                continue
+            if before_close and d == sampled_day:
+                continue                     # 当日未走完的一根，不进历史
+            days.setdefault(d, {}).setdefault(code, {})["full"] = amt
     in_a14 = A14_WINDOW[0] <= (at.hour, at.minute) <= A14_WINDOW[1]
     for it in snap["items"]:
         if it["status"] != "ok" or not it.get("live"):
@@ -801,6 +853,12 @@ def build_card(snap: dict) -> str:
     if miss.get("no_base") or miss.get("no_share"):
         names = (miss.get("no_base") or []) + (miss.get("no_share") or [])
         tail.append(f"基准不足（日线不到 {MIN_BASE_DAYS} 个交易日）或尚未开盘，不出倍数：" + "、".join(names))
+    # 基准过期标注（2026-12-19，M6）：保留数字并注明，不拒绝计算
+    stale = [i for i in items if (i.get("base_gap_days") or 0) >= 1]
+    if stale:
+        worst = max(stale, key=lambda i: i.get("base_gap_days") or 0)
+        tail.append(f"基准截至 {str(worst.get('base_end') or '')[5:]}，"
+                    f"缺 {worst.get('base_gap_days')} 个交易日（{len(stale)} 只受影响）")
     src = f"行情 {snap['quote_source'] or '无'} · 日线基准 {snap['kline_source'] or '自存历史'}"
     if snap["is_live"]:
         lo, hi = snap["share_range"]

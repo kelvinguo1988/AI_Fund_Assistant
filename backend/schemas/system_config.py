@@ -22,6 +22,12 @@ class AIConfigUpdate(BaseModel):
     ai_fallback_base_url: Optional[str] = Field(None, description="备用 Base URL（空=沿用主 Base URL）")
     ai_fallback_model_id: Optional[str] = Field(None, description="备用模型 ID（如 opencode-zen-free/deepseek-v4.1-flash-free）")
 
+    # ── 同花顺金融数据（2026-12-19）────────────────────────────────────
+    # 空串 = 清除；不传 = 不改。保存新 Key 时清掉鉴权类冷却。
+    # 页面上的「保存」只提交非空值，删除走独立的「清除」按钮 —— 否则输入框
+    # 留空点保存会把 Key 删掉，与输入框提示的「留空 = 不改」矛盾。
+    hithink_api_key: Optional[str] = Field(None, description="同花顺金融数据 API Key")
+
 
 class AIModelPreset(BaseModel):
     """预设模型配置"""
@@ -48,6 +54,8 @@ class AIConfigOut(BaseModel):
     presets: list[AIModelPreset] = Field(default_factory=list)
     version: Optional[str] = Field(None, description="系统版本（顶栏显示）")
     build_sha: Optional[str] = Field(None, description="构建 commit 短哈希（Docker 构建注入）")
+    # 同花顺 Key 是否已配置（2026-12-19）：只回布尔，不回显 Key
+    hithink_key_set: bool = Field(False, description="同花顺金融数据 Key 是否已配置")
 
 
 class ScoringTier(BaseModel):

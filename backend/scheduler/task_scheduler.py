@@ -343,6 +343,14 @@ class TaskScheduler:
                 logger.info(f"调度任务完成: schedule_id={schedule_id}")
                 return
 
+            # 全市场趋势增量（交易日 12:30 与 20:30 各一次，不推送）：
+            # 增量文件每天几点生成还不确定，跑两次，第一次拿到新数据就跳过第二次
+            if sched and sched.task_type == "market_breadth_update":
+                async with async_session_factory() as session:
+                    await self._run_market_breadth_update(session, sched)
+                logger.info(f"调度任务完成: schedule_id={schedule_id}")
+                return
+
             # ── 分析段（独立会话，显式持锁而非依赖 run_analysis 内部加锁）──
             lock = await self._acquire_run_lock(schedule_id)
             if lock is None:
@@ -534,6 +542,38 @@ class TaskScheduler:
             logger.warning(msg)
             log_source_failure(module=f"scheduler.etf_volume_brief.push.{sched.id}",
                                message=msg, category="push")
+
+    async def _run_market_breadth_update(self, session, sched: Schedule) -> None:
+        """全市场趋势增量：不推送，全程静默失败（日志 + 埋点）。
+
+        当天已经拿到新数据就跳过（两次任务里第二次通常是空跑）；落后超过
+        7 个交易日时服务层会拒绝增量并提示重新全量导入，这里把原因记下来。
+        """
+        from backend.services.error_log_service import log_source_failure
+
+        try:
+            from backend.services import market_breadth_service as svc
+            from backend.services import market_panel
+            from backend.utils.timezone import beijing_today
+
+            local = market_panel.latest_trade_date()
+            if local and local >= beijing_today().isoformat():
+                logger.info(f"全市场面板已是当日数据（{local}），跳过 schedule_id={sched.id}")
+                return
+            out = await svc.refresh(session)
+        except Exception as e:  # noqa: BLE001 - 增量失败不影响其他任务
+            msg = (f"全市场趋势增量失败 schedule_id={sched.id}: "
+                   f"{type(e).__name__}: {str(e)[:200]}")
+            logger.warning(msg)
+            log_source_failure(module=f"scheduler.market_breadth.{sched.id}",
+                               message=msg, category="other")
+            return
+        if not out.get("ok"):
+            msg = (f"全市场趋势增量未完成 schedule_id={sched.id}: "
+                   f"{out.get('reason') or '原因未知'}")
+            logger.warning(msg)
+            log_source_failure(module=f"scheduler.market_breadth.{sched.id}",
+                               message=msg, category="data")
 
     async def register_auto_backtest_now(self) -> None:
         """供系统配置保存后立即重载自动回测任务（开关变更生效）"""

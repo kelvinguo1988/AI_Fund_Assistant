@@ -16,6 +16,7 @@ import type {
   MarketTemperature,
   UsMarketTiming,
   CredentialStatus,
+  HithinkTestResult,
 } from '../types';
 
 const BASE = '/api/system';
@@ -66,4 +67,9 @@ export const systemApi = {
 
   updateQualityConfig: (data: QualityConfigUpdate) =>
     apiClient.put<ApiResponse<QualityConfigOut>>(`${BASE}/quality-config`, data).then((r) => r.data),
+
+  /** 同花顺「测试连接」：只发 1 个请求，服务端 10 秒冷却；返回体不含 Key */
+  testHithink: () =>
+    apiClient.post<ApiResponse<HithinkTestResult>>(`${BASE}/hithink-test`, {}, { timeout: 30000 })
+      .then((r) => r.data),
 };

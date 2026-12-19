@@ -146,6 +146,31 @@ class TestBuildSummary:
         assert len(numbers) > 30                          # 前提：确实检查到了数字
         assert [n for n in numbers if n not in page] == []
 
+    def test_lhb_and_breadth_lines(self):
+        """龙虎榜一行 + 市场宽度一行（2026-12-19）：有数据才出现，且数字与页面一致"""
+        facts = {
+            "lhb": {"trade_date": "2026-12-18",
+                    "line": "龙虎榜（12-18）：上榜 83 只，机构净卖出 6.40 亿"
+                            "（21 只净买、27 只净卖），活跃游资 12 个。"},
+            "breadth": {"breadth": [
+                {"trade_date": "2026-12-18", "up_1d_pct": 55.3, "above_ma20_pct": 61.2,
+                 "above_ma60_pct": 48.7, "strong_trend_n": 320, "new_high_20": 45,
+                 "new_low_20": 18, "liq_top10_share": 38.4, "n_turnover_ge_10y": 210,
+                 "n_turnover_ge_1y": 1420}], "lines": []},
+        }
+        lines = build_summary(facts)
+        assert lines[0].startswith("龙虎榜（12-18）：上榜 83 只")
+        assert lines[1] == ("市场宽度（12-18）：上涨占比 55.3%，站上 20 日线 61.2%，"
+                            "站上 60 日线 48.7%。")
+        page = render_html(facts).split("</style>")[1]
+        for line in lines:
+            assert line in page
+
+    def test_no_lhb_or_breadth_no_lines(self):
+        assert build_summary({"lhb": {"trade_date": "2026-12-18", "status": "failed"},
+                              "breadth": {"breadth": []}}) == []
+        assert build_summary({"lhb": None, "breadth": None}) == []
+
 
 class TestRenderSummary:
     def test_prefers_llm_narrative(self):

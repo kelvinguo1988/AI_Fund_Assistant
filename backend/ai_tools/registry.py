@@ -9,13 +9,18 @@ AISkill-as-tool 与未来外部 MCP 工具源（ToolSource 抽象）在 P4 接�
 import inspect
 import json
 import logging
+import os
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROWS = 500          # 单次工具返回行数上限（超出截断并标记）
 MAX_TOOL_JSON_CHARS = 12000  # 序列化字符上限，双保险
+EXPORT_DIR = "data/agent_tool_exports"   # 截断时完整结果落盘（容器里只有 data/ 是持久的）
+EXPORT_KEEP = 100            # 最多保留多少个文件
 
 
 @dataclass
@@ -237,20 +242,69 @@ def compact_rows(items: list[dict], keep: Optional[list[str]] = None,
     return {"cols": cols, "rows": [[it.get(c) for c in cols] for it in items]}
 
 
-def _truncate_rows(data: Any) -> tuple[Any, bool]:
-    """list 结果行数裁剪；dict 中若有 rows/items 列表同样裁剪"""
+def _truncate_rows(data: Any) -> tuple[Any, bool, int]:
+    """list 结果行数裁剪；dict 中若有 rows/items 列表同样裁剪。
+
+    返回 (裁剪后数据, 是否截断, 原始总行数)。总行数给调用方写进说明，
+    让模型知道「还有多少没看到」。
+    """
     truncated = False
-    if isinstance(data, list) and len(data) > MAX_TOOL_ROWS:
-        data, truncated = data[:MAX_TOOL_ROWS], True
+    total = 0
+    if isinstance(data, list):
+        total = len(data)
+        if total > MAX_TOOL_ROWS:
+            data, truncated = data[:MAX_TOOL_ROWS], True
     elif isinstance(data, dict):
         for key in ("rows", "items", "data"):
             v = data.get(key)
-            if isinstance(v, list) and len(v) > MAX_TOOL_ROWS:
-                data = dict(data)
-                data[key] = v[:MAX_TOOL_ROWS]
-                truncated = True
+            if isinstance(v, list):
+                total = len(v)
+                if total > MAX_TOOL_ROWS:
+                    data = dict(data)
+                    data[key] = v[:MAX_TOOL_ROWS]
+                    truncated = True
                 break
-    return data, truncated
+    return data, truncated, total
+
+
+def _export_dir() -> Path:
+    """落盘目录。相对路径按项目根解析（容器与本地一致），可用环境变量覆盖（测试用）"""
+    raw = os.getenv("AGENT_TOOL_EXPORT_DIR") or EXPORT_DIR
+    p = Path(raw)
+    if not p.is_absolute():
+        p = Path(__file__).resolve().parents[2] / raw
+    return p
+
+
+def _save_export(name: str, payload: str) -> Optional[str]:
+    """截断时把完整结果写到 data/agent_tool_exports/<工具名>_<时间>.json，返回路径。
+
+    放 `data/` 是因为容器只有这个目录是持久化的，换容器不丢。工具结果里
+    只有行情、净值、分析这类只读数据，不含密钥。
+    失败只记日志返回 None（不能因为落盘失败让工具调用整体失败）。
+    """
+    try:
+        d = _export_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:60]
+        path = d / f"{safe}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.json"
+        path.write_text(payload, encoding="utf-8")
+        _prune_exports(d)
+        return str(path)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("工具结果落盘失败 %s: %s: %s", name, type(e).__name__, e)
+        return None
+
+
+def _prune_exports(d: Path) -> None:
+    """只保留最新 EXPORT_KEEP 个文件（按修改时间）"""
+    try:
+        files = sorted((p for p in d.glob("*.json") if p.is_file()),
+                       key=lambda p: p.stat().st_mtime)
+        for p in files[:-EXPORT_KEEP]:
+            p.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 async def execute_tool(
@@ -267,16 +321,35 @@ async def execute_tool(
         return json.dumps({"ok": False, "error": f"未知工具: {name}"}, ensure_ascii=False)
     try:
         result = await d.handler(db, **arguments)
-        result, truncated = _truncate_rows(result)
+        # 完整结果先序列化一份：两条截断路径都要把它落盘，模型才有办法看全量
+        full_payload = json.dumps(result, ensure_ascii=False, default=str)
+        result, truncated, rows_total = _truncate_rows(result)
         payload = json.dumps(result, ensure_ascii=False, default=str)
+
         if len(payload) > MAX_TOOL_JSON_CHARS:
-            # 粗略兜底：压缩为截断说明 + 前段文本，提示模型缩小查询范围
+            saved = _save_export(name, full_payload)
+            note = (f"结果超过 {MAX_TOOL_JSON_CHARS} 字符被截断，请缩小 days/codes 范围重试"
+                    + (f"；全量已保存到 {saved}" if saved else "；全量落盘失败"))
             return json.dumps({
                 "ok": True, "truncated": True,
-                "note": f"结果超过 {MAX_TOOL_JSON_CHARS} 字符被截断，请缩小 days/codes 范围重试",
+                "saved_path": saved, "rows_total": rows_total,
+                "note": note,
                 "preview": payload[:MAX_TOOL_JSON_CHARS],
             }, ensure_ascii=False)
-        return json.dumps({"ok": True, "truncated": truncated, "data": json.loads(payload)}, ensure_ascii=False)
+
+        if truncated:
+            # 行数截断：旧实现只标 truncated=true、连提示语都没有，模型只能猜
+            saved = _save_export(name, full_payload)
+            note = (f"已返回前 {MAX_TOOL_ROWS} 行（共 {rows_total} 行）"
+                    + (f"，全量在 {saved}" if saved else "；全量落盘失败"))
+            return json.dumps({
+                "ok": True, "truncated": True,
+                "saved_path": saved, "rows_total": rows_total,
+                "note": note, "data": json.loads(payload),
+            }, ensure_ascii=False)
+
+        return json.dumps({"ok": True, "truncated": False,
+                           "data": json.loads(payload)}, ensure_ascii=False)
     except TypeError as e:
         return json.dumps({"ok": False, "error": f"参数错误: {e}", "expected_schema": d.parameters}, ensure_ascii=False)
     except Exception as e:

@@ -17,6 +17,8 @@ from backend.routers.holiday import router as holiday_router
 from backend.routers.position import router as position_router
 from backend.routers.weekly_report import router as weekly_report_router
 from backend.routers.etf_volume import router as etf_volume_router
+from backend.routers.dragon_tiger import router as dragon_tiger_router
+from backend.routers.market_breadth import router as market_breadth_router
 
 router = APIRouter()
 
@@ -36,3 +38,5 @@ router.include_router(holiday_router, prefix="/holiday", tags=["调休同步"])
 router.include_router(position_router, prefix="/positions", tags=["我的持仓"])
 router.include_router(weekly_report_router, prefix="/weekly-report", tags=["周度复盘"])
 router.include_router(etf_volume_router, prefix="/etf-volume", tags=["ETF 量能"])
+router.include_router(dragon_tiger_router, prefix="/market/dragon-tiger", tags=["龙虎榜观察"])
+router.include_router(market_breadth_router, prefix="/market/breadth", tags=["全市场趋势"])
