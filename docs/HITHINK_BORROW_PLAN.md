@@ -373,7 +373,7 @@ def run_checks(history, net_worth_trend, lhb_daily, breadth) -> list[dict]     #
 **(d) 全市场面板的 SQL 检查。** 照对方的声明式写法，每次导入或增量后跑一遍，结果进健康面板：
 
 ```
-panel.not_empty            raw_kline_daily 非空
+panel.not_empty            raw_kline_daily 非空（从未导入时降级为 info，见下）
 panel.keys_not_null        thscode、trade_date 不为空
 panel.pk_unique            (thscode, trade_date) 不重复
 panel.ohlc_sane            high ≥ low，开高低收都大于 0
@@ -384,6 +384,8 @@ panel.breadth_sane        breadth_daily 每个交易日最多一行，各占比�
 ```
 
 结果进两处：`collect_health()` 多一个 `quality` 字段；ETF 量能页面在有 `error` 级问题时显示一条提示。
+
+**空库不算错误（2026-12-19 上线后修正）**：首次部署时面板里一条数据都没有，那是等人点「全量导入」，不是故障。`run_panel_checks()` 先数 `raw_kline_daily`：为空且没有 `last_full_import` 记录时只返回一条 `panel.empty`（info，`ok=true`），不进 error 计数；有导入记录却查不到日 K 才报 `panel.not_empty` error。否则仪表盘与健康快照会常驻一条红字，把真正的数据问题淹掉。
 
 涉及文件：修改 `backend/services/etf_volume_service.py`、`backend/services/data_source_health.py`、`frontend/src/pages/EtfVolumePage.tsx`；新增 `backend/services/data_quality.py`、`tests/test_data_quality.py`。
 

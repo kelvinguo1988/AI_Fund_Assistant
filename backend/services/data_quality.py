@@ -223,7 +223,12 @@ _PANEL_CHECKS: list[tuple[str, str, str]] = [
 
 
 def run_panel_checks() -> list[dict]:
-    """每次导入或增量后跑一遍（结果进健康面板与页面提示）"""
+    """每次导入或增量后跑一遍（结果进健康面板与页面提示）
+
+    面板里一条数据都没有时不算错误：首次部署本来就等着人点「全量导入」，
+    这时报 error 会让仪表盘与健康快照常驻一条红字（2026-12-19 部署后实测）。
+    但导入过（有 last_full_import 记录）却查不到日 K，就是真问题，照常报 error。
+    """
     try:
         from backend.services import market_panel
 
@@ -232,6 +237,18 @@ def run_panel_checks() -> list[dict]:
     except Exception as e:  # noqa: BLE001 - duckdb 未装 / 库损坏
         return [{"check": "panel.available", "severity": "error", "ok": False,
                  "scope": "", "detail": f"全市场面板不可用：{type(e).__name__}"}]
+
+    try:
+        rows = market_panel.scalar("SELECT COUNT(*) FROM raw_kline_daily")
+    except Exception as e:  # noqa: BLE001 - 库文件损坏
+        return [{"check": "panel.available", "severity": "error", "ok": False,
+                 "scope": "", "detail": f"全市场面板不可读：{type(e).__name__}"}]
+    if not rows:
+        if not market_panel.get_meta("last_full_import"):
+            return [{"check": "panel.empty", "severity": "info", "ok": True,
+                     "scope": "", "detail": "尚未导入全市场数据，首次导入后开始检查"}]
+        return [{"check": "panel.not_empty", "severity": "error", "ok": False,
+                 "scope": "", "detail": "有导入记录但日 K 表为空"}]
 
     out = []
     for name, severity, sql in _PANEL_CHECKS:

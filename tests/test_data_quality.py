@@ -135,10 +135,29 @@ class TestPanelChecks:
         yield
         market_panel.close()
 
-    def test_empty_panel_fails_not_empty_only(self):
+    def test_fresh_panel_is_not_an_error(self):
+        """首次部署还没导入：一条 info，不进 error 计数（部署后实测过这个误报）"""
+        results = {r["check"]: r for r in dq.run_panel_checks()}
+        assert results["panel.empty"]["severity"] == "info"
+        assert results["panel.empty"]["ok"] is True
+        assert dq.summarize(list(results.values()))["error"] == 0
+
+    def test_imported_but_empty_is_an_error(self):
+        """有导入记录却查不到日 K —— 这才是真问题"""
+        from backend.services import market_panel as mp
+
+        mp.set_meta("last_full_import", "2026-12-19 20:00:00")
         results = {r["check"]: r for r in dq.run_panel_checks()}
         assert results["panel.not_empty"]["ok"] is False
-        # 其余检查在空表上应该通过（不是被「没数据」带成失败）
+        assert results["panel.not_empty"]["severity"] == "error"
+
+    def test_other_checks_pass_on_empty_tables(self):
+        from backend.services import market_panel as mp
+
+        mp.connect().execute("INSERT INTO raw_kline_daily VALUES (?,?,?,?,?,?,?,?)",
+                             ["600000.SH", "2026-12-18", 10, 11, 9, 10.5, 1e6, 1e8])
+        results = {r["check"]: r for r in dq.run_panel_checks()}
+        # 除「有数据」以外的检查在空表上应通过（不被「没数据」带成失败）
         assert results["panel.pk_unique"]["ok"] is True
         assert results["panel.breadth_sane"]["ok"] is True
 
@@ -164,6 +183,9 @@ class TestPanelChecks:
         from backend.services import market_panel as mp
 
         con = mp.connect()
+        # 日 K 非空才会跑完整检查（空面板只返回一条 info）
+        con.execute("INSERT INTO raw_kline_daily VALUES (?,?,?,?,?,?,?,?)",
+                    ["600000.SH", "2026-12-18", 10, 11, 9, 10.5, 1e6, 1e8])
         con.execute("INSERT INTO raw_adjustment_events VALUES (?,?,?,?,?,?)",
                     ["600000.SH", "2026-12-18", 0.1, 0, 0, 0])
         con.execute("INSERT INTO raw_adjustment_events VALUES (?,?,?,?,?,?)",

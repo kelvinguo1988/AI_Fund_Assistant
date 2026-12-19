@@ -7,6 +7,7 @@
 - [新功能] 龙虎榜机构与游资观察（M1）：`GET /api/market/dragon-tiger`、`POST /api/market/dragon-tiger/refresh`（60 秒冷却）、`GET /api/market/dragon-tiger/stock`（个股机构明细，当天缓存）；每日汇总存 KV `lhb_daily`（保留 250 个交易日），首次回填 25 个交易日、之后每次顺手补 5 个；仪表盘卡片 + 全部榜/机构榜/游资榜三视角视图 + 个股下钻；周报「情绪与估值」段加一行；固定声明「只反映上榜股票的席位交易，不构成投资建议」
 - [新功能] 全市场趋势研究（M2）：本地 DuckDB 面板 `data/market_panel.duckdb`（原始层/计算层/视图层，`memory_limit=512MB`、`threads=1`、单连接单写），全量与增量导入、复权事件与前复权因子、宽度与流动性分层计算、新鲜度闸门（落后超 7 个交易日拒绝增量）、8 条 SQL 质量检查；`GET /api/market/breadth`、`/status`、`POST /import`（后台）、`/refresh`（60 秒冷却）；仪表盘「市场宽度与流动性」卡（三条线、分层、指数对照、数据日期与口径）；周报市场环境段加宽度/趋势结构/流动性分层三行；新增定时任务类型 `market_breadth_update`
 - [新功能] 数据质量声明式检查（M6，`backend/services/data_quality.py`）：ETF 量能四项（全天成交额为正、14 点不超全天、按自身中位数的离群、尾盘形状 info）、龙虎榜两项（count 对账、机构净额越界）、宽度一项（占比范围与家数）、净值序列一项，结果进健康快照 `quality` 字段；ETF 量能页在 error 级问题时提示
+- [修复] 全市场面板从未导入时不再报 `panel.not_empty` error：首次部署本来就在等人点「全量导入」，此前会让仪表盘和健康快照常驻一条红字（NAS 上线后实测）；现在只返回一条 `panel.empty` info，有导入记录却查不到日 K 才算 error。同一处补上宽度卡的导入入口——空库时接口仍返回 `available=true`，原先走「可用」分支渲染，空态文案让用户「做一次全量导入」，而导入按钮只存在于不可用分支
 - [改进] ETF 量能基准过期标注：基准末点缺 1 个交易日以上时保留倍数并在卡片/页面标注「基准截至 MM-DD，缺 N 个交易日」；14:00 采样的当日 K 线不再写进历史（未收盘的一天不算全天）
 - [改进] Agent 结果纪律：工具结果被截断时完整结果落盘 `data/agent_tool_exports/`（保留最近 100 份），返回体带 `saved_path` / `rows_total` / 提示；提示词明确「大结果读文件、不反复重查」
 - [测试] 文档即契约：`tests/test_docs_contract.py` 校验 README「API 概览」与真实路由双向一致（含豁免清单及理由）、反引号里的仓库路径存在、JSON 代码块可解析；README 补齐 11 条缺失路由

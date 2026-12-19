@@ -324,6 +324,8 @@ class TestPanelChecks:
         assert results["panel.pk_unique"]["ok"] is True
         assert results["panel.not_empty"]["ok"] is True
 
-    def test_empty_panel_reports_not_empty_failure(self, panel):
+    def test_fresh_panel_reports_info_not_error(self, panel):
+        """首次部署还没导入：info 而不是 error（否则仪表盘常驻红字）"""
         results = {c["check"]: c for c in data_quality.run_panel_checks()}
-        assert results["panel.not_empty"]["ok"] is False
+        assert results["panel.empty"]["severity"] == "info"
+        assert [c for c in results.values() if c["severity"] == "error" and not c["ok"]] == []

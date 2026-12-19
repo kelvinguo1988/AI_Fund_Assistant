@@ -165,8 +165,10 @@ const MarketBreadthCard: React.FC = () => {
     );
   }
 
-  // 没装 duckdb / 库损坏 / 还没导入：给出可操作的下一步，而不是整块消失
-  if (error || !payload?.available) {
+  // 没装 duckdb / 库损坏 / 还没导入：给出可操作的下一步，而不是整块消失。
+  // 「还没导入」必须走这里：接口在空库上仍返回 available=true（读得到库，只是没数据），
+  // 若按可用渲染，空态文案会让用户「做一次全量导入」，而导入按钮只在这个分支里。
+  if (error || !payload?.available || (!payload?.data_date && !importing)) {
     return (
       <Card variant="outlined" sx={{ mb: 2, borderStyle: 'dashed' }}>
         <CardContent sx={{ p: 1.5, '&:last-child': { pb: 1.5 } }}>
